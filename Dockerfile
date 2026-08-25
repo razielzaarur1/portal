@@ -1,5 +1,8 @@
 FROM node:18-alpine
 
+# Install Icarus Verilog compiler and build dependencies
+RUN apk add --no-cache iverilog g++ make
+
 # Set working directory
 WORKDIR /app
 
