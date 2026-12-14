@@ -1,465 +1,12 @@
 /* ==========================================================================
-   VeriLearn Simulation Engine & WebAssembly Icarus Verilog Bridge (simulator.js)
-   Features:
-     - 100% Client-Side WebAssembly (Icarus Verilog ivlpp + ivl + vvp) via Web Worker
-     - Hierarchical "Building Blocks" Auto-Injection (MODULE_LIBRARY)
-     - Dynamic Self-Checking Testbench Generation with $dumpfile("dump.vcd")
-     - ModelSim / HDLBits Compatible Log Generation and Comparison Table
-     - Local JavaScript Simulator Fallback
+   VeriLearn grading engine (simulator.js)
+     - Runs Icarus Verilog (ivlpp + ivl + vvp) as WebAssembly in a Web Worker
+     - Grades the student's design against the lesson's reference solution:
+       the same stimulus drives both, and every output is compared on every
+       sample (lesson samples + reset + exhaustive / random vectors)
+     - Returns per-sample rows (for the result table / truth table) and the
+       VCD dump (for the waveform viewer)
    ========================================================================== */
-
-class LocalSimulator {
-  /**
-   * Helper: Parse nested begin...end blocks safely using stack depth.
-   */
-  static getAlwaysBlocks(code) {
-    const blocks = [];
-    const regex = /always\s*@\s*\(([^)]+)\)/g;
-    let match;
-    while ((match = regex.exec(code)) !== null) {
-      const list = match[1].trim();
-      const startIdx = regex.lastIndex;
-      
-      let body = "";
-      let idx = startIdx;
-      while (idx < code.length && /\s/.test(code[idx])) {
-        idx++;
-      }
-      
-      if (code.substring(idx, idx + 5) === 'begin') {
-        let depth = 1;
-        let pos = idx + 5;
-        while (pos < code.length && depth > 0) {
-          if (code.substring(pos, pos + 5) === 'begin' && !/[a-zA-Z0-9_]/.test(code[pos-1] || '') && !/[a-zA-Z0-9_]/.test(code[pos+5] || '')) {
-            depth++;
-            pos += 5;
-          } else if (code.substring(pos, pos + 3) === 'end' && !/[a-zA-Z0-9_]/.test(code[pos-1] || '') && !/[a-zA-Z0-9_]/.test(code[pos+3] || '')) {
-            depth--;
-            pos += 3;
-          } else {
-            pos++;
-          }
-        }
-        body = code.substring(idx, pos);
-      } else {
-        let pos = idx;
-        while (pos < code.length && code[pos] !== ';') {
-          pos++;
-        }
-        body = code.substring(idx, pos + 1);
-      }
-      blocks.push({ list, body });
-    }
-    return blocks;
-  }
-
-  /**
-   * Helper: Translate Verilog statements into JavaScript syntax.
-   */
-  static translateVerilogToJS(body) {
-    let js = body;
-    
-    // Strip Verilog comments
-    js = js.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
-
-    // Convert Verilog numeric literals (1'b0, 8'hFF, 10'd5)
-    js = js.replace(/(\d+)'([bB])([01_xXzZ]+)/g, (m, w, r, val) => parseInt(val.replace(/_/g, ''), 2));
-    js = js.replace(/(\d+)'([hH])([0-9a-fA-F_]+)/g, (m, w, r, val) => parseInt(val.replace(/_/g, ''), 16));
-    js = js.replace(/(\d+)'([dD])([0-9_]+)/g, (m, w, r, val) => parseInt(val.replace(/_/g, ''), 10));
-    
-    // Convert begin/end
-    js = js.replace(/\bbegin\b/g, '{').replace(/\bend\b/g, '}');
-    
-    // Convert Verilog case statements to JavaScript if-else chains (bypasses switch fall-through)
-    const caseRegex = /\bcase\s*\(([^)]+)\)([\s\S]*?)\bendcase\b/g;
-    js = js.replace(caseRegex, (match, selExpr, caseBody) => {
-      selExpr = selExpr.trim();
-      const lines = caseBody.split(';');
-      let isFirst = true;
-      let resultJs = "";
-      
-      for (let line of lines) {
-        line = line.trim();
-        if (!line) continue;
-        
-        const labelMatch = line.match(/^([^:]+):([\s\S]*)$/);
-        if (labelMatch) {
-          const label = labelMatch[1].trim();
-          const stmt = labelMatch[2].trim();
-          
-          if (label === 'default') {
-            resultJs += ` } else { ${stmt};`;
-          } else {
-            if (isFirst) {
-              resultJs += `if ((${selExpr}) === ${label}) { ${stmt};`;
-              isFirst = false;
-            } else {
-              resultJs += ` } else if ((${selExpr}) === ${label}) { ${stmt};`;
-            }
-          }
-        } else {
-          resultJs += ` ${line};`;
-        }
-      }
-      if (!isFirst) {
-        resultJs += " }";
-      }
-      return resultJs;
-    });
-
-    // Convert bit slicing in expressions: var[3:0]
-    js = js.replace(/\b([a-zA-Z_][a-zA-Z0-9_]*)\[(\d+):(\d+)\]/g, (m, varName, uStr, lStr) => {
-      const u = parseInt(uStr, 10);
-      const l = parseInt(lStr, 10);
-      const high = Math.max(u, l);
-      const low = Math.min(u, l);
-      const width = high - low + 1;
-      const mask = (1 << width) - 1;
-      return `(((${varName}) >> ${low}) & ${mask})`;
-    });
-
-    // Convert single bit indexing: var[3]
-    js = js.replace(/\b([a-zA-Z_][a-zA-Z0-9_]*)\[(\d+)\](?!\s*=)/g, (m, varName, idxStr) => {
-      const idx = parseInt(idxStr, 10);
-      return `(((${varName}) >> ${idx}) & 1)`;
-    });
-
-    // Convert blocking assignments: var = expr; (avoiding <=, >=, ==, ===)
-    js = js.replace(/\b([a-zA-Z_][a-zA-Z0-9_]*(?:\s*\[[^\]]+\])?)\s*=\s*(?![=<])([^;]+);/g, 'context["$1"] = $2;');
-    
-    // Convert non-blocking assignments: var <= expr;
-    js = js.replace(/\b([a-zA-Z_][a-zA-Z0-9_]*(?:\s*\[[^\]]+\])?)\s*<=\s*([^;]+);/g, 'nextState["$1"] = $2;');
-
-    return js;
-  }
-
-  /**
-   * Helper: Parse signal widths from module declaration.
-   */
-  static getSignalWidths(code) {
-    const widths = {};
-    const regex = /(?:input|output|reg|wire)\s+(?:reg\s+|wire\s+)?\[(\d+):(\d+)\]\s*([^,;)\n]+)/g;
-    let match;
-    while ((match = regex.exec(code)) !== null) {
-      const high = parseInt(match[1], 10);
-      const low = parseInt(match[2], 10);
-      const width = Math.abs(high - low) + 1;
-      const sigs = match[3].split(',').map(s => s.trim());
-      sigs.forEach(s => {
-        if (s) widths[s] = width;
-      });
-    }
-    return widths;
-  }
-
-  /**
-   * Client-side Verilog parser & evaluator for Verilog combinational & sequential logic.
-   */
-  static evaluate(userCode, expectedOutputs, lessonId) {
-    const cleanCode = userCode.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
-
-    // 1. Basic Syntax Validation
-    if (!cleanCode.includes('module') || !cleanCode.includes('endmodule')) {
-      return {
-        compileError: true,
-        status: 'Compile Error',
-        log: `# vlog top_module.v\n# ** Error: top_module.v(1): Module declaration or endmodule missing.\n# Errors: 1, Warnings: 0`
-      };
-    }
-
-    const rawLines = userCode.split('\n');
-    for (let idx = 0; idx < rawLines.length; idx++) {
-      const line = rawLines[idx].replace(/\/\/.*$/, '').trim();
-      if (!line) continue;
-
-      // Check assign statement MUST end with semicolon
-      if (/^assign\b/.test(line) && !/;[ \t]*$/.test(line)) {
-        return {
-          compileError: true,
-          status: 'Compile Error',
-          log: `# vlog top_module.v\n# ** Error: top_module.v(${idx + 1}): syntax error near '${line}', missing ';'\n# Errors: 1, Warnings: 0`
-        };
-      }
-
-      // Check wire/reg/parameter statement outside port list MUST end with semicolon or comma
-      if (/^(wire|reg|integer|parameter)\b/.test(line) && !/[;,][ \t]*$/.test(line)) {
-        return {
-          compileError: true,
-          status: 'Compile Error',
-          log: `# vlog top_module.v\n# ** Error: top_module.v(${idx + 1}): syntax error near '${line}', missing ';'\n# Errors: 1, Warnings: 0`
-        };
-      }
-
-      // Check statement immediately before endmodule
-      if (line === 'endmodule' && idx > 0) {
-        const prevLine = rawLines[idx - 1].replace(/\/\/.*$/, '').trim();
-        if (prevLine && !/[;{}]\s*$/.test(prevLine) && !prevLine.endsWith('end') && !prevLine.endsWith('begin') && !prevLine.endsWith(')')) {
-          return {
-            compileError: true,
-            status: 'Compile Error',
-            log: `# vlog top_module.v\n# ** Error: top_module.v(${idx}): syntax error near '${prevLine}', missing ';'\n# Errors: 1, Warnings: 0`
-          };
-        }
-      }
-    }
-
-    const alwaysBlocks = this.getAlwaysBlocks(cleanCode);
-    const widths = this.getSignalWidths(cleanCode);
-
-    // Extract continuous assignments: assign out = expr; and wire [x:y] out = expr;
-    const assignMatches = [...cleanCode.matchAll(/(?:assign|wire(?:\s*\[\d+:\d+\])?)\s+([a-zA-Z0-9_]+(?:\s*\[[^\]]+\])?)\s*=\s*([^;]+);/g)];
-    const assignments = {};
-    assignMatches.forEach(match => {
-      const varName = match[1].trim();
-      const expr = match[2].trim();
-      assignments[varName] = expr;
-    });
-
-    // Extract d_flip_flop instances if any
-    const dffInstances = [];
-    const dffRegex = /\bd_flip_flop\s+([a-zA-Z0-9_]+)\s*\(([\s\S]*?)\);/g;
-    let dffMatch;
-    while ((dffMatch = dffRegex.exec(cleanCode)) !== null) {
-      const instName = dffMatch[1];
-      const portsStr = dffMatch[2];
-      const portMap = {};
-      const portRegex = /\.([a-zA-Z0-9_]+)\s*\(([^)]+)\)/g;
-      let pMatch;
-      while ((pMatch = portRegex.exec(portsStr)) !== null) {
-        portMap[pMatch[1].trim()] = pMatch[2].trim();
-      }
-      dffInstances.push({ instName, portMap });
-    }
-
-    const state = {};
-    let lastClk = 0;
-    const actualOutputs = [];
-
-    // 2. Evaluate each test vector cycle
-    for (let i = 0; i < expectedOutputs.length; i++) {
-      const testStep = expectedOutputs[i];
-      const context = { ...testStep };
-
-      // Determine clock edge
-      const curClk = testStep['clk'] !== undefined ? testStep['clk'] : 0;
-      const isRisingEdge = (lastClk === 0 && curClk === 1);
-      lastClk = curClk;
-
-      const nextState = {};
-
-      // Run sequential clocked blocks on rising edge (posedge clk)
-      if (isRisingEdge) {
-        if (dffInstances.length > 0) {
-          dffInstances.forEach(inst => {
-            const { portMap } = inst;
-            const rstSignal = portMap['reset'] || 'reset';
-            const isRst = context[rstSignal] !== undefined ? context[rstSignal] : (state[rstSignal] || 0);
-            const qPort = portMap['q'];
-            const dExpr = portMap['d'];
-
-            let nextBit = 0;
-            if (!isRst && dExpr) {
-              nextBit = this.evaluateExpression(dExpr, { ...context, ...state }) & 1;
-            }
-
-            const sliceMatch = qPort ? qPort.match(/^([a-zA-Z0-9_]+)\[(\d+)\]$/) : null;
-            if (sliceMatch) {
-              const vecName = sliceMatch[1];
-              const bitIdx = parseInt(sliceMatch[2], 10);
-              if (nextState[vecName] === undefined) {
-                nextState[vecName] = state[vecName] !== undefined ? state[vecName] : 0;
-              }
-              if (nextBit) {
-                nextState[vecName] |= (1 << bitIdx);
-              } else {
-                nextState[vecName] &= ~(1 << bitIdx);
-              }
-            } else if (qPort) {
-              nextState[qPort] = nextBit;
-            }
-          });
-        }
-
-        alwaysBlocks.forEach(block => {
-          if (block.list.includes('posedge clk') || block.list.includes('posedge')) {
-            try {
-              const js = this.translateVerilogToJS(block.body);
-              const runContext = { ...context, ...state };
-              const run = new Function('context', 'nextState', 'state', `with(context) { ${js} }`);
-              run(runContext, nextState, state);
-            } catch (e) {
-              console.warn('Sequential always block evaluation error:', e);
-            }
-          }
-        });
-      }
-
-      // Apply nextState updates to register state (with width masking)
-      Object.keys(nextState).forEach(k => {
-        const width = widths[k] || 1;
-        state[k] = (nextState[k] >>> 0) & ((1 << width) - 1);
-      });
-
-      // Run continuous assignments first (e.g. intermediate wires, res_add = a + b)
-      Object.keys(assignments).forEach(varName => {
-        try {
-          const expr = assignments[varName];
-          const val = this.evaluateExpression(expr, { ...context, ...state });
-          context[varName] = val;
-        } catch (e) {
-          console.warn(`Evaluation error for ${varName}:`, e);
-          context[varName] = 0;
-        }
-      });
-
-      // Run combinational always blocks: always @(*) or always @(inputs)
-      alwaysBlocks.forEach(block => {
-        if (block.list.includes('*') || (!block.list.includes('clk') && !block.list.includes('posedge'))) {
-          try {
-            const js = this.translateVerilogToJS(block.body);
-            const runContext = { ...context, ...state };
-            const run = new Function('context', 'nextState', 'state', `with(context) { ${js} }`);
-            run(runContext, nextState, state);
-            Object.keys(runContext).forEach(k => {
-              const width = widths[k];
-              if (width && typeof runContext[k] === 'number') {
-                const mask = width === 32 ? 0xFFFFFFFF : ((1 << width) - 1);
-                context[k] = (runContext[k] >>> 0) & mask;
-              } else {
-                context[k] = runContext[k];
-              }
-            });
-          } catch (e) {
-            console.warn('Combinational always block evaluation error:', e);
-          }
-        }
-      });
-
-      // Re-run continuous assignments for outputs driven by combinational always blocks
-      Object.keys(assignments).forEach(varName => {
-        try {
-          const expr = assignments[varName];
-          const val = this.evaluateExpression(expr, { ...context, ...state });
-          context[varName] = val;
-        } catch (e) {
-          context[varName] = 0;
-        }
-      });
-
-      // Build output record for this cycle
-      const outputState = { time: testStep.time || (i * 5) };
-      Object.keys(testStep).forEach(k => {
-        outputState[k] = context[k] !== undefined ? context[k] : (state[k] !== undefined ? state[k] : 0);
-      });
-
-      actualOutputs.push(outputState);
-    }
-
-    return {
-      compileError: false,
-      actualOutputs,
-      totalSamples: expectedOutputs.length
-    };
-  }
-
-  /**
-   * Safely evaluate a Verilog expression string given variable context.
-   */
-  static evaluateExpression(expr, context) {
-    let jsExpr = expr.trim();
-
-    // 1. Handle Vector Replication {N{val}}
-    const repMatch = jsExpr.match(/^\{\s*(\d+)\s*\{\s*([a-zA-Z0-9_]+)\s*\}\s*\}$/);
-    if (repMatch) {
-      const count = parseInt(repMatch[1], 10);
-      const varName = repMatch[2];
-      const bitVal = context[varName] !== undefined ? context[varName] : 0;
-      return bitVal ? ((1 << count) - 1) : 0;
-    }
-
-    // 2. Handle Concatenation Operator {a, b, c, ...} — multi-signal
-    if (jsExpr.match(/^\{[^{}]+\}$/) && !jsExpr.match(/^\{\s*\d+\s*\{/)) {
-      const inner = jsExpr.slice(1, -1);
-      const signals = inner.split(',').map(s => s.trim());
-      let result = 0;
-      for (const sig of signals) {
-        const sliceMatch = sig.match(/^([a-zA-Z0-9_]+)\[(\d+):(\d+)\]$/);
-        const indexMatch = sig.match(/^([a-zA-Z0-9_]+)\[(\d+)\]$/);
-        let bitWidth = 1;
-        let bitVal = 0;
-        if (sliceMatch) {
-          const v = context[sliceMatch[1]] !== undefined ? context[sliceMatch[1]] : 0;
-          const high = Math.max(parseInt(sliceMatch[2]), parseInt(sliceMatch[3]));
-          const low = Math.min(parseInt(sliceMatch[2]), parseInt(sliceMatch[3]));
-          bitWidth = high - low + 1;
-          bitVal = (v >> low) & ((1 << bitWidth) - 1);
-        } else if (indexMatch) {
-          const v = context[indexMatch[1]] !== undefined ? context[indexMatch[1]] : 0;
-          bitWidth = 1;
-          bitVal = (v >> parseInt(indexMatch[2])) & 1;
-        } else if (sig.match(/^[a-zA-Z0-9_]+$/)) {
-          const v = context[sig] !== undefined ? context[sig] : 0;
-          bitWidth = Math.max(1, 32 - Math.clz32(v || 1));
-          bitVal = v;
-        } else if (sig.match(/^\d+$/)) {
-          bitVal = parseInt(sig);
-          bitWidth = Math.max(1, 32 - Math.clz32(bitVal || 1));
-        }
-        result = (((result >>> 0) << bitWidth) | (bitVal & ((1 << bitWidth) - 1))) >>> 0;
-      }
-      return result >>> 0;
-    }
-
-    // 3. Handle Bit Slicing e.g. in[3:2] or bus[2:0]
-    jsExpr = jsExpr.replace(/([a-zA-Z0-9_]+)\[(\d+):(\d+)\]/g, (match, varName, uStr, lStr) => {
-      const val = context[varName] !== undefined ? context[varName] : 0;
-      const upper = parseInt(uStr, 10);
-      const lower = parseInt(lStr, 10);
-      const high = Math.max(upper, lower);
-      const low = Math.min(upper, lower);
-      const width = high - low + 1;
-      const mask = (1 << width) - 1;
-      return (val >> low) & mask;
-    });
-
-    // 4. Handle Bit Indexing e.g. in[2]
-    jsExpr = jsExpr.replace(/([a-zA-Z0-9_]+)\[(\d+)\]/g, (match, varName, bitIdx) => {
-      const val = context[varName] !== undefined ? context[varName] : 0;
-      const idx = parseInt(bitIdx, 10);
-      return (val >> idx) & 1;
-    });
-
-    // 5. Handle Verilog bitwise NOT on named signals before variable substitution
-    jsExpr = jsExpr.replace(/~\s*([a-zA-Z_][a-zA-Z0-9_]*)/g, (match, name) => {
-      const val = context[name] !== undefined ? context[name] : null;
-      if (val !== null) return String((~val) >>> 0);
-      return match;
-    });
-
-    // 6. Replace variable names with context values
-    Object.keys(context).sort((a, b) => b.length - a.length).forEach(key => {
-      const regex = new RegExp(`\\b${key}\\b`, 'g');
-      jsExpr = jsExpr.replace(regex, context[key]);
-    });
-
-    // 7. Replace Verilog operators with JS equivalent
-    jsExpr = jsExpr
-      .replace(/~\s*1/g, '0')
-      .replace(/~\s*0/g, '1')
-      .replace(/&&/g, '&&')
-      .replace(/\|\|/g, '||')
-      .replace(/&/g, '&')
-      .replace(/\|/g, '|')
-      .replace(/\^/g, '^');
-
-    try {
-      const val = (new Function(`return (${jsExpr});`))();
-      return typeof val === 'number' ? (val >>> 0) : 0; // 32-bit unsigned
-    } catch (e) {
-      return 0;
-    }
-  }
-}
 
 const MODULE_LIBRARY = {
   half_adder: `
@@ -665,351 +212,400 @@ endmodule
 `
 };
 
+
+const stripComments = code => code.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/.*$/gm, '');
+
 function getHelperDependencies(userCode) {
   const dependencies = [];
   const added = new Set();
+  const own = stripComments(userCode);
   function scan(code) {
     for (const [name, modCode] of Object.entries(MODULE_LIBRARY)) {
-      if (!added.has(name)) {
-        const usageRegex = new RegExp(`\\b${name}\\b`, 'g');
-        const declaredRegex = new RegExp(`\\bmodule\\s+${name}\\b`, 'g');
-        if (usageRegex.test(code) && !declaredRegex.test(userCode)) {
-          added.add(name);
-          dependencies.push({ name: `${name}.v`, code: modCode });
-          scan(modCode);
-        }
+      if (added.has(name)) continue;
+      const used = new RegExp(`\\b${name}\\b\\s*(#\\s*\\(|[A-Za-z_])`).test(code);
+      const declared = new RegExp(`\\bmodule\\s+${name}\\b`).test(own);
+      if (used && !declared) {
+        added.add(name);
+        dependencies.push({ name: `${name}.v`, code: modCode });
+        scan(modCode);
       }
     }
   }
-  scan(userCode);
+  scan(own);
   return dependencies;
 }
 
-
-
-function parseVerilogPorts(userCode) {
-  const modMatches = [...userCode.matchAll(/\bmodule\s+([a-zA-Z0-9_]+)\b/g)].map(m => m[1]);
-  const topName = modMatches.includes('top_module') ? 'top_module' : (modMatches[modMatches.length - 1] || 'top_module');
-  const modRegex = new RegExp(`\\bmodule\\s+${topName}\\s*(?:#\\s*\\([^)]*\\)\\s*)?\\(([^;]*?)\\);`, 's');
-  const match = userCode.match(modRegex);
-  const inputs = [];
-  const outputs = [];
-
-  if (match) {
-    const portListStr = match[1];
-    const portDecls = portListStr.split(',').map(s => s.trim()).filter(Boolean);
-    portDecls.forEach(decl => {
-      const pMatch = decl.match(/(input|output)\s+(?:signed\s+)?(?:reg\s+|wire\s+)?(?:\[(\d+):(\d+)\]\s+)?([a-zA-Z0-9_]+)/);
-      if (pMatch) {
-        const dir = pMatch[1];
-        const high = pMatch[2] !== undefined ? parseInt(pMatch[2], 10) : 0;
-        const low = pMatch[3] !== undefined ? parseInt(pMatch[3], 10) : 0;
-        const width = pMatch[2] !== undefined ? Math.abs(high - low) + 1 : 1;
-        const name = pMatch[4];
-        if (dir === 'input') inputs.push({ name, width, high, low });
-        else outputs.push({ name, width, high, low });
-      }
-    });
+/* --------------------------------------------------------------------------
+   Reference model: the lesson's solution, with every module renamed to *__ref
+   so it can live next to the student's modules in one simulation.
+   -------------------------------------------------------------------------- */
+function buildReference(lesson) {
+  const sol = lesson.solutionCode || '';
+  const deps = getHelperDependencies(sol);
+  const all = [sol, ...deps.map(d => d.code)].map(stripComments).join('\n');
+  const names = [...all.matchAll(/\bmodule\s+([A-Za-z_]\w*)/g)].map(m => m[1]);
+  let code = all;
+  for (const n of names) {
+    // instantiations first ("name inst (" / "name #("), then declarations
+    code = code.replace(new RegExp(`(^|[^\\w.$])${n}(?=\\s*(#\\s*\\(|[A-Za-z_]\\w*\\s*\\())`, 'gm'), `$1${n}__ref`)
+               .replace(new RegExp(`\\bmodule\\s+${n}\\b(?!__ref)`, 'g'), `module ${n}__ref`);
   }
-  return { inputs, outputs, topName };
+  let info = null;
+  if (window.VLog) {
+    try {
+      const d = window.VLog.build([{ name: 'solution.v', code: sol }, ...deps.map(x => ({ name: x.name, code: x.code }))]);
+      info = describeDesign(d);
+    } catch (e) { console.warn('Reference parse failed', e); }
+  }
+  if (!info) info = regexPorts(sol);
+  return { code, info };
 }
 
-function generateVerilogTestbench(userCode, expectedOutputs, lessonId) {
-  const { inputs, outputs, topName } = parseVerilogPorts(userCode);
-
-  let tb = `// Auto-generated VeriLearn Testbench (Lesson ${lessonId})\n`;
-  tb += '`timescale 1ns/1ps\n\n';
-  tb += 'module tb;\n';
-
-  inputs.forEach(inp => {
-    if (inp.width > 1) {
-      tb += `    reg [${inp.high}:${inp.low}] ${inp.name};\n`;
-    } else {
-      tb += `    reg ${inp.name};\n`;
-    }
+function describeDesign(d) {
+  const trig = new Map();
+  d.procs.forEach(p => p.trig.forEach(t => { if (!trig.has(t.net)) trig.set(t.net, new Set()); trig.get(t.net).add(t.edge); }));
+  const isResetName = n => /^(a?rst|a?reset|areset|clr|clear|rst_?n|reset_?n|resetn|rstn|nrst|nreset|arst_?n|sreset)$/i.test(n);
+  const port = n => ({ name: n.local, w: n.w, msb: n.msb, lsb: n.lsb, signed: n.signed });
+  const inputs = d.inputs.map(n => {
+    const p = port(n);
+    const edges = trig.get(n);
+    if (/^(clk|clock|ck|i_clk|clk_in)$/i.test(n.local) && n.w === 1) p.role = 'clock';
+    else if (n.w === 1 && (isResetName(n.local) || (edges && d.clocks[0] && n !== d.clocks[0] && edges.size))) {
+      p.role = 'reset';
+      p.activeLow = /(_n|n|_b)$/i.test(n.local) && !/^(a?rst|reset|clr|clear|areset)$/i.test(n.local) || (edges && edges.has('neg') && !edges.has('pos'));
+    } else if (edges && n.w === 1 && !p.role) p.role = 'clock';
+    return p;
   });
+  if (!inputs.some(p => p.role === 'clock') && d.clocks[0]) { const c = inputs.find(p => p.name === d.clocks[0].local); if (c) c.role = 'clock'; }
+  return { top: d.topName, inputs, outputs: d.outputs.map(port), sequential: d.procs.length > 0 };
+}
 
-  outputs.forEach(out => {
-    if (out.width > 1) {
-      tb += `    wire [${out.high}:${out.low}] ${out.name};\n`;
-    } else {
-      tb += `    wire ${out.name};\n`;
-    }
-  });
-
-  tb += '\n    integer error_count = 0;\n';
-  tb += '    integer sample_idx = 0;\n\n';
-
-  tb += `    ${topName} uut (\n`;
-  const allPorts = [...inputs, ...outputs];
-  const portConnections = allPorts.map(p => `        .${p.name}(${p.name})`);
-  tb += portConnections.join(',\n');
-  tb += '\n    );\n\n';
-
-  const hasExplicitClk = expectedOutputs.length > 0 && expectedOutputs[0].clk !== undefined;
-  const hasClkPort = inputs.some(i => i.name === 'clk');
-
-  if (hasClkPort && !hasExplicitClk) {
-    tb += '    initial begin\n';
-    tb += '        clk = 0;\n';
-    tb += '        forever #5 clk = ~clk;\n';
-    tb += '    end\n\n';
-  }
-
-  tb += '    initial begin\n';
-  tb += '        $dumpfile("/dump.vcd");\n';
-  tb += '        $dumpvars(0, tb);\n\n';
-
-  expectedOutputs.forEach((step, idx) => {
-    tb += `        // Sample #${idx + 1}\n`;
-    if (hasExplicitClk && step.clk !== undefined) {
-      inputs.forEach(inp => {
-        if (inp.name !== 'clk') {
-          const val = step[inp.name] !== undefined ? step[inp.name] : 0;
-          tb += `        ${inp.name} = ${inp.width}'d${val};\n`;
-        }
-      });
-      tb += `        #1; clk = 1'b${step.clk};\n`;
-      tb += `        #4;\n`;
-    } else if (hasClkPort) {
-      inputs.forEach(inp => {
-        if (inp.name !== 'clk') {
-          const val = step[inp.name] !== undefined ? step[inp.name] : 0;
-          tb += `        ${inp.name} = ${inp.width}'d${val};\n`;
-        }
-      });
-      tb += `        @(posedge clk);\n`;
-      tb += `        #1;\n`;
-    } else {
-      inputs.forEach(inp => {
-        const val = step[inp.name] !== undefined ? step[inp.name] : 0;
-        tb += `        ${inp.name} = ${inp.width}'d${val};\n`;
-      });
-      tb += `        #5;\n`;
-    }
-
-    const outDisplayFmt = outputs.map(o => `${o.name}=%0d`).join(' ');
-    const outDisplayVars = outputs.map(o => o.name).join(', ');
-
-    tb += `        $display("SAMPLE %0d: ${outDisplayFmt}", ${idx}, ${outDisplayVars});\n`;
-
-    outputs.forEach(out => {
-      if (step[out.name] !== undefined) {
-        tb += `        if (${out.name} !== ${out.width}'d${step[out.name]}) begin\n`;
-        if (idx === 0 && (hasClkPort || hasExplicitClk) && (step.clk === 0 || !hasExplicitClk)) {
-          tb += `            if (${out.name} === ${out.width}'bx) begin\n`;
-          tb += `                // Initial unclocked state (x) on sample 0 before first clock transition\n`;
-          tb += `            end else begin\n`;
-          tb += `                $display("  [MISMATCH at sample %0d] ${out.name}: Expected %0d, Got %b", ${idx}, ${step[out.name]}, ${out.name});\n`;
-          tb += '                error_count = error_count + 1;\n';
-          tb += `            end\n`;
-        } else {
-          tb += `            $display("  [MISMATCH at sample %0d] ${out.name}: Expected %0d, Got %b", ${idx}, ${step[out.name]}, ${out.name});\n`;
-          tb += '            error_count = error_count + 1;\n';
-        }
-        tb += '        end\n';
-      }
+// Fallback port parser (only used if the JS front end cannot read the solution)
+function regexPorts(code) {
+  const clean = stripComments(code);
+  const mods = [...clean.matchAll(/\bmodule\s+([A-Za-z_]\w*)/g)].map(m => m[1]);
+  const top = mods.includes('top_module') ? 'top_module' : mods[mods.length - 1] || 'top_module';
+  const m = clean.match(new RegExp(`\\bmodule\\s+${top}\\s*(?:#\\s*\\([\\s\\S]*?\\)\\s*)?\\(([\\s\\S]*?)\\);`));
+  const inputs = [], outputs = [];
+  if (m) {
+    let dir = null, w = 1, msb = 0, lsb = 0;
+    m[1].split(',').map(s => s.trim()).forEach(decl => {
+      const pm = decl.match(/^(input|output|inout)?\s*(?:wire|reg|logic)?\s*(?:signed\s+)?(?:\[(\d+)\s*:\s*(\d+)\]\s*)?([A-Za-z_]\w*)$/);
+      if (!pm) return;
+      if (pm[1]) { dir = pm[1]; msb = pm[2] !== undefined ? +pm[2] : 0; lsb = pm[3] !== undefined ? +pm[3] : 0; w = Math.abs(msb - lsb) + 1; }
+      const p = { name: pm[4], w, msb, lsb };
+      if (dir === 'input') {
+        if (/^(clk|clock)$/i.test(p.name)) p.role = 'clock';
+        else if (/^(a?rst|reset|rst_n|reset_n|areset|clr)$/i.test(p.name)) { p.role = 'reset'; p.activeLow = /_n$/.test(p.name); }
+        inputs.push(p);
+      } else outputs.push(p);
     });
-    tb += '\n';
+  }
+  return { top, inputs, outputs, sequential: /posedge|negedge/.test(clean) };
+}
+
+/* --------------------------------------------------------------------------
+   Test bench: drives the student's design and the reference with the same
+   stimulus and compares every output on every sample.
+     phase 1: the lesson's own sample vectors (in order)
+     phase 2: reset pulse (sequential designs with a reset input)
+     phase 3: every input combination (small combinational designs)
+              or random vectors / random clock cycles
+   Output lines:  @S <n> <phase> <mismatch> <time> <inputs...> | <yours ref>...
+                  @OUT <name> <mismatches>     @DONE <samples> <errors>
+   -------------------------------------------------------------------------- */
+const TB_RANDOM_COMB = 300;
+const TB_RANDOM_CYCLES = 200;
+const TB_EXHAUSTIVE_BITS = 12;
+const TB_TRUTH_TABLE_BITS = 6;
+const TB_SHOW_RANDOM = 16;
+
+function vlit(w, v) {
+  const n = Number(v);
+  if (typeof v === 'string' && /^[01xz]+$/i.test(v)) return `${w}'b${v}`;
+  if (!Number.isFinite(n)) return `${w}'d0`;
+  if (n < 0) return `-${w}'sd${-n}`;
+  return `${w}'d${BigInt(Math.trunc(n))}`;
+}
+
+function generateTestbench(info, lesson, userTop) {
+  const ins = info.inputs, outs = info.outputs;
+  const clk = ins.find(p => p.role === 'clock');
+  const rst = ins.find(p => p.role === 'reset');
+  const data = ins.filter(p => p !== clk);
+  const decl = (kw, p, suffix = '') => `    ${kw} ${p.w > 1 ? `[${p.w - 1}:0] ` : ''}${p.name}${suffix};\n`;
+  const maxW = Math.max(1, ...outs.map(o => o.w));
+  const expected = (lesson.expectedOutputs || []).filter(s => s && typeof s === 'object');
+  const explicitClk = !!(clk && expected.length && expected[0][clk.name] !== undefined);
+  const dataBits = data.reduce((s, p) => s + p.w, 0);
+  const exhaustive = !info.sequential && !clk && dataBits <= TB_EXHAUSTIVE_BITS;
+  const truthTable = exhaustive && dataBits <= TB_TRUTH_TABLE_BITS;
+  const dumpLimit = expected.length + (rst ? 2 : 0) + (truthTable ? (1 << dataBits) : 40);
+
+  let tb = `// VeriLearn auto-generated test bench (lesson ${lesson.id})\n\`timescale 1ns/1ps\n\nmodule tb;\n`;
+  ins.forEach(p => tb += decl('reg', p));
+  outs.forEach(p => { tb += decl('wire', p); tb += decl('wire', p, '__ref'); });
+  tb += `    integer tb_samples = 0, tb_errors = 0, tb_shown = 0, tb_i = 0, tb_seed = ${lesson.id * 7919 + 17};\n`;
+  outs.forEach((o, i) => tb += `    integer tb_mm${i} = 0;\n`);
+  tb += `    reg tb_mismatch = 0, tb_show = 1, tb_clocked = 0;\n\n`;
+  const conn = (suffix) => [...ins.map(p => `.${p.name}(${p.name})`), ...outs.map(p => `.${p.name}(${p.name}${suffix})`)].join(', ');
+  tb += `    ${userTop} uut (${conn('')});\n`;
+  tb += `    ${info.top}__ref ref_model (${conn('__ref')});\n\n`;
+  // bitwise compare: a bit only counts when the reference bit is 0 or 1
+  tb += `    function tb_differ(input [${maxW - 1}:0] u, input [${maxW - 1}:0] r, input integer w);\n`;
+  tb += `        integer k;\n        begin\n            tb_differ = 0;\n`;
+  tb += `            for (k = 0; k < w; k = k + 1)\n                if ((r[k] === 1'b0 || r[k] === 1'b1) && u[k] !== r[k]) tb_differ = 1;\n        end\n    endfunction\n\n`;
+  tb += `    task tb_check(input integer phase);\n        begin\n            tb_samples = tb_samples + 1;\n            tb_mismatch = 0;\n`;
+  outs.forEach((o, i) => {
+    tb += `            if (tb_differ(${o.name}, ${o.name}__ref, ${o.w})${clk ? ` && (tb_clocked || !(^${o.name} === 1'bx))` : ''}) begin tb_mismatch = 1; tb_mm${i} = tb_mm${i} + 1; end\n`;
   });
+  tb += `            if (tb_mismatch) tb_errors = tb_errors + 1;\n`;
+  tb += `            if (tb_show || (tb_mismatch && tb_shown < 30)) begin\n                if (!tb_show) tb_shown = tb_shown + 1;\n`;
+  const fmt = [...ins.map(() => '%b'), '|', ...outs.map(() => '%b %b')].join(' ');
+  const args = [...ins.map(p => p.name), ...outs.flatMap(o => [o.name, o.name + '__ref'])].join(', ');
+  tb += `                $display("@S %0d %0d %0d %0t ${fmt}", tb_samples, phase, tb_mismatch, $time${args ? ', ' + args : ''});\n            end\n`;
+  tb += `            if (tb_samples == ${dumpLimit}) $dumpoff;\n        end\n    endtask\n\n`;
+  if (clk) tb += `    always @(posedge ${clk.name}) tb_clocked = 1;\n\n`;
 
-  tb += '        #5;\n';
-  tb += '        if (error_count == 0) begin\n';
-  tb += '            $display("ALL TESTS PASSED: %0d samples verified successfully with 0 errors.", sample_idx + 1);\n';
-  tb += '        end else begin\n';
-  tb += '            $display("[TEST FAILED]: Total %0d mismatches found.", error_count);\n';
-  tb += '        end\n';
-  tb += '        $finish;\n';
-  tb += '    end\n\n';
-  tb += 'endmodule\n';
+  const setInputs = (step) => data.map(p => `${p.name} = ${vlit(p.w, step[p.name] !== undefined ? step[p.name] : 0)}; `).join('');
+  const randomAssign = () => {
+    if (!data.length) return '';
+    const total = dataBits; const words = Math.ceil(total / 32);
+    let s = `{${data.map(p => p.name).join(', ')}} = {${Array(words).fill('$random(tb_seed)').join(', ')}}; `;
+    if (rst) s += `${rst.name} = (($random(tb_seed) & 15) == 0) ? 1'b${rst.activeLow ? 0 : 1} : 1'b${rst.activeLow ? 1 : 0}; `;
+    return s;
+  };
+  const cycle = (inputsCode, phase) => `        #1; ${inputsCode}\n        #4; ${clk.name} = 1;\n        #4; tb_check(${phase});\n        #1; ${clk.name} = 0;\n`;
 
+  tb += `    initial begin\n        $dumpfile("/dump.vcd");\n        $dumpvars(1, tb);\n        $dumpvars(0, tb.uut);\n`;
+  tb += '        ' + ins.map(p => `${p.name} = 0;`).join(' ') + '\n';
+  if (rst && rst.activeLow) tb += `        ${rst.name} = 1;\n`;
+  // phase 1: lesson samples
+  expected.forEach(step => {
+    if (explicitClk) tb += `        ${setInputs(step)}\n        #1; ${clk.name} = 1'b${step[clk.name] ? 1 : 0};\n        #4; tb_check(1);\n`;
+    else if (clk) tb += cycle(setInputs(step), 1);
+    else tb += `        ${setInputs(step)}\n        #5; tb_check(1);\n`;
+  });
+  if (explicitClk) tb += `        #1; ${clk.name} = 0;\n`;
+  // phase 2: reset
+  if (clk && rst) {
+    for (let i = 0; i < 2; i++) tb += cycle(`${data.filter(p => p !== rst).map(p => `${p.name} = 0; `).join('')}${rst.name} = 1'b${rst.activeLow ? 0 : 1};`, 2);
+    tb += `        ${rst.name} = 1'b${rst.activeLow ? 1 : 0};\n`;
+  }
+  // phase 3
+  if (exhaustive && data.length) {
+    tb += `        tb_show = ${truthTable ? 1 : 0};\n`;
+    tb += `        for (tb_i = 0; tb_i < ${1 << dataBits}; tb_i = tb_i + 1) begin\n            {${data.map(p => p.name).join(', ')}} = tb_i;\n            #5; tb_check(3);\n        end\n`;
+  } else if (clk) {
+    tb += `        for (tb_i = 0; tb_i < ${TB_RANDOM_CYCLES}; tb_i = tb_i + 1) begin\n            tb_show = (tb_i < ${TB_SHOW_RANDOM});\n`;
+    tb += cycle(randomAssign(), 3).replace(/^ {8}/gm, '            ');
+    tb += `        end\n`;
+  } else if (data.length) {
+    tb += `        {${data.map(p => p.name).join(', ')}} = 0; tb_show = 1; #5; tb_check(3);\n`;
+    tb += `        {${data.map(p => p.name).join(', ')}} = {${dataBits}{1'b1}}; #5; tb_check(3);\n`;
+    tb += `        for (tb_i = 0; tb_i < ${TB_RANDOM_COMB}; tb_i = tb_i + 1) begin\n            tb_show = (tb_i < ${TB_SHOW_RANDOM});\n            ${randomAssign()}\n            #5; tb_check(3);\n        end\n`;
+  } else {
+    tb += `        #5; tb_check(3);\n`;
+  }
+  outs.forEach((o, i) => tb += `        $display("@OUT ${o.name} %0d", tb_mm${i});\n`);
+  tb += `        $display("@DONE %0d %0d", tb_samples, tb_errors);\n        $finish;\n    end\n\n`;
+  tb += `    initial begin\n        #10000000;\n        $display("@TIMEOUT");\n        $finish;\n    end\nendmodule\n`;
   return tb;
+}
+
+function parseTbOutput(text, info) {
+  const ins = info.inputs, outs = info.outputs;
+  const rows = []; const perOutput = {}; let done = null; const userLines = [];
+  const lines = (text || '').split('\n');
+  for (const line of lines) {
+    if (line.startsWith('@S ')) {
+      const [head, tail] = line.slice(3).split(' | ');
+      const h = head.trim().split(/\s+/);
+      const t = (tail || '').trim().split(/\s+/).filter(Boolean);
+      const row = { n: +h[0], phase: +h[1], mismatch: h[2] === '1', time: +h[3], inputs: {}, yours: {}, ref: {}, bad: {} };
+      ins.forEach((p, i) => row.inputs[p.name] = h[4 + i]);
+      outs.forEach((o, i) => {
+        row.yours[o.name] = t[2 * i]; row.ref[o.name] = t[2 * i + 1];
+        row.bad[o.name] = bitsDiffer(t[2 * i], t[2 * i + 1]);
+      });
+      rows.push(row);
+    } else if (line.startsWith('@OUT ')) {
+      const [, name, n] = line.split(/\s+/); perOutput[name] = +n;
+    } else if (line.startsWith('@DONE ')) {
+      const [, s, e] = line.split(/\s+/); done = { samples: +s, errors: +e };
+    } else if (line.trim() && !line.startsWith('@TIMEOUT') && !/^VCD info|dumpfile/.test(line)) {
+      userLines.push(line);
+    }
+  }
+  return { rows, perOutput, done, timedOut: /@TIMEOUT/.test(text || ''), userLines };
+}
+
+function bitsDiffer(u, r) {
+  if (!u || !r) return false;
+  const w = Math.max(u.length, r.length);
+  u = u.padStart(w, '0'); r = r.padStart(w, '0');
+  for (let i = 0; i < w; i++) { const rb = r[i].toLowerCase(); if ((rb === '0' || rb === '1') && u[i].toLowerCase() !== rb) return true; }
+  return false;
+}
+
+// Turn Icarus messages into something a student can act on
+function explainCompileError(log, userTop) {
+  const hints = [];
+  const L = log || '';
+  if (/port ``?(\w+)'' is not a port of uut|port (\w+) is not a port of uut/i.test(L)) {
+    const m = L.match(/port ``?(\w+)''? is not a port of uut/i); hints.push(`הפורט '${m ? m[1] : ''}' חסר במודול שלך. בדוק שהשמות זהים בדיוק לדרישה במשימה.`);
+  }
+  if (/Unknown module type:\s*(\w+)/.test(L)) { const m = L.match(/Unknown module type:\s*(\w+)/); hints.push(`המודול '${m[1].replace(/__ref$/, '')}' לא מוגדר. צריך להגדיר אותו (module ${m[1].replace(/__ref$/, '')} ...) או לבדוק את האיות.`); }
+  if (/is not a valid l-value/.test(L)) hints.push('השמה בתוך always מותרת רק ל-reg. הגדר את האות כ-output reg / reg.');
+  if (/Unable to bind wire\/reg\/memory `?(\w+)/.test(L)) { const m = L.match(/Unable to bind wire\/reg\/memory `?(\w+)/); hints.push(`האות '${m[1]}' לא הוגדר. הוסף הגדרת wire/reg או בדוק את האיות.`); }
+  if (/syntax error/i.test(L)) hints.push('שגיאת תחביר: בדוק ; בסוף כל פקודה, begin/end תואמים, ו-endmodule בסוף.');
+  if (/reg .* cannot be driven by primitives or continuous assignment/i.test(L)) hints.push("אי אפשר לבצע assign ל-reg. השתמש ב-wire (output) או בבלוק always.");
+  return hints;
 }
 
 class SimulationManager {
   constructor() {
     this.worker = null;
-    this.pendingRequests = new Map();
-    this.reqIdCounter = 0;
-    this.initWorker();
+    this.pending = new Map();
+    this.reqId = 0;
   }
 
-  initWorker() {
+  ensureWorker() {
+    if (this.worker || typeof Worker === 'undefined') return this.worker;
     try {
-      if (typeof Worker !== 'undefined') {
-        this.worker = new Worker('js/verilog_worker.js', { type: 'module' });
-        this.worker.onmessage = (e) => this.handleWorkerMessage(e);
-        this.worker.onerror = (err) => {
-          console.warn('Icarus Verilog WASM Worker error:', err);
-        };
-      }
+      this.worker = new Worker('js/verilog_worker.js', { type: 'module' });
+      this.worker.onmessage = (e) => this.onMessage(e);
+      this.worker.onerror = (err) => {
+        console.warn('Icarus Verilog worker error:', err);
+        for (const [id, req] of this.pending) req.resolve({ success: false, status: 'Engine Error', logs: 'WebAssembly engine failed to start: ' + (err.message || 'unknown error') });
+        this.pending.clear();
+        this.resetWorker();
+      };
     } catch (e) {
-      console.warn('Failed to initialize WebAssembly Web Worker, fallback enabled:', e);
+      console.warn('Cannot start the WebAssembly worker:', e);
       this.worker = null;
     }
+    return this.worker;
   }
 
-  handleWorkerMessage(e) {
-    const { id, type, message, success, passed, status, logs, vcd } = e.data;
-    const req = this.pendingRequests.get(id);
-    if (!req) return;
+  resetWorker() { try { this.worker && this.worker.terminate(); } catch (e) { } this.worker = null; }
 
-    if (type === 'status') {
-      if (typeof req.onProgress === 'function') {
-        req.onProgress(message);
-      }
-    } else if (type === 'result') {
-      this.pendingRequests.delete(id);
-      req.resolve({ success, passed, status, logs, vcd });
-    }
+  onMessage(e) {
+    const { id, type, message } = e.data;
+    const req = this.pending.get(id);
+    if (!req) return;
+    if (type === 'status') { req.onStatus && req.onStatus(message); return; }
+    this.pending.delete(id);
+    req.resolve(e.data);
+  }
+
+  runWorker(files, onProgress) {
+    const worker = this.ensureWorker();
+    if (!worker) return Promise.resolve({ success: false, status: 'Engine Error', logs: 'This browser cannot run Web Workers.' });
+    const id = `sim_${++this.reqId}`;
+    return new Promise(resolve => {
+      let timer = setTimeout(() => fail('טעינת המהדר של Verilog לקחה יותר מדי זמן. בדוק את החיבור לאינטרנט ונסה שוב.'), 90000);
+      const fail = (msg) => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        this.resetWorker(); // the only way to stop a runaway simulation
+        resolve({ success: false, status: 'Timeout', logs: msg });
+      };
+      this.pending.set(id, {
+        resolve: (r) => { clearTimeout(timer); resolve(r); },
+        onStatus: (msg) => {
+          onProgress && onProgress(msg);
+          if (/Running simulation/.test(msg)) { clearTimeout(timer); timer = setTimeout(() => fail('הסימולציה נעצרה אחרי 20 שניות. כנראה יש בתכנון לולאה צירופית (אות שתלוי בעצמו) או מעגל שלא מתייצב.'), 20000); }
+        }
+      });
+      worker.postMessage({ id, files, generation: '2012' });
+    });
   }
 
   async simulate(userCode, lesson, onProgress) {
-    const expected = lesson.expectedOutputs || [];
-    const dependencies = getHelperDependencies(userCode);
-    const testbenchCode = generateVerilogTestbench(userCode, expected, lesson.id);
+    userCode = normalizeSource(userCode);
+    const ref = buildReference(lesson);
+    const info = ref.info;
+    const notes = [];
 
-    // 1. Run in WebAssembly Web Worker if supported
-    if (this.worker) {
+    // Which of the student's modules is the design under test?
+    let userTop = info.top;
+    let userPorts = null;
+    if (window.VLog) {
       try {
-        const reqId = `sim_${++this.reqIdCounter}_${Date.now()}`;
-        const workerPromise = new Promise((resolve) => {
-          this.pendingRequests.set(reqId, { resolve, onProgress });
-        });
-
-        this.worker.postMessage({
-          id: reqId,
-          userCode,
-          testbenchCode,
-          dependencies,
-          generation: '2012'
-        });
-
-        // Set a 15-second timeout safeguard
-        const timeoutPromise = new Promise((resolve) => {
-          setTimeout(() => {
-            resolve({
-              success: false,
-              passed: false,
-              status: 'Timeout',
-              logs: 'Simulation timed out after 15 seconds (possible infinite loop in sequential logic).',
-              vcd: null
-            });
-          }, 15000);
-        });
-
-        const simResult = await Promise.race([workerPromise, timeoutPromise]);
-
-        // If worker ran successfully without engine abort, return formatted result
-        if (simResult && simResult.status !== 'Engine Error') {
-          return this.formatSimulationResult(simResult, expected);
-        }
-
-        console.warn('WASM engine encountered an error, falling back to LocalSimulator:', simResult.logs);
-      } catch (err) {
-        console.warn('Worker execution failed, attempting fallback:', err);
+        const deps = getHelperDependencies(userCode);
+        const d = window.VLog.build([{ name: 'design.v', code: userCode }, ...deps.map(x => ({ name: x.name, code: x.code }))], { top: info.top });
+        userTop = d.topName;
+        userPorts = { inputs: d.inputs.map(n => n.local), outputs: d.outputs.map(n => n.local), widths: Object.fromEntries([...d.inputs, ...d.outputs].map(n => [n.local, n.w])) };
+        if (userTop !== info.top && userTop !== 'top_module') notes.push(`המשימה מבקשת מודול בשם '${info.top}'; נבדק המודול '${userTop}'.`);
+        (d.warnings || []).forEach(w => notes.push(`שורה ${w.line}: ${w.msg}`));
+      } catch (e) { /* Icarus will report the real error */ }
+    }
+    if (!userPorts) {
+      const names = [...stripComments(userCode).matchAll(/\bmodule\s+([A-Za-z_]\w*)/g)].map(m => m[1]);
+      if (!names.length) {
+        return this.compileError(`# ** Error: design.v: no 'module ... endmodule' found\n`, ['הקוד חייב להכיל module ... endmodule.'], info);
       }
+      if (!names.includes(info.top)) userTop = names.length === 1 ? names[0] : names[names.length - 1];
+    }
+    if (userPorts) {
+      const missing = [...info.inputs, ...info.outputs].filter(p => !userPorts.inputs.includes(p.name) && !userPorts.outputs.includes(p.name));
+      if (missing.length) {
+        const list = missing.map(p => `${info.inputs.includes(p) ? 'input' : 'output'} ${p.w > 1 ? `[${p.w - 1}:0] ` : ''}${p.name}`).join(', ');
+        return this.compileError(`# ** Error: module '${userTop}' is missing port(s): ${list}\n`, [`חסרים פורטים במודול: ${list}. השמות והרוחבים צריכים להתאים לדרישה.`], info);
+      }
+      const wrongDir = info.inputs.filter(p => userPorts.outputs.includes(p.name)).concat(info.outputs.filter(p => userPorts.inputs.includes(p.name)));
+      if (wrongDir.length) return this.compileError(`# ** Error: wrong port direction: ${wrongDir.map(p => p.name).join(', ')}\n`, [`כיוון הפורט שגוי (input/output): ${wrongDir.map(p => p.name).join(', ')}`], info);
+      [...info.inputs, ...info.outputs].forEach(p => { if (userPorts.widths[p.name] !== p.w) notes.push(`הפורט '${p.name}' ברוחב ${userPorts.widths[p.name]} ביט, והמשימה מצפה ל-${p.w} ביט.`); });
     }
 
-    // 2. Fallback: LocalSimulator
-    if (typeof LocalSimulator !== 'undefined') {
-      const localRes = LocalSimulator.evaluate(userCode, expected, lesson.id);
-      return {
-        engine: 'Local JavaScript Evaluator (Fallback)',
-        isWasm: false,
-        passed: !localRes.compileError && localRes.mismatches === 0,
-        status: localRes.compileError ? 'Compile Error' : (localRes.mismatches === 0 ? 'Success' : 'Incorrect'),
-        log: `[Engine: Local JavaScript Evaluator (Fallback)]\n--------------------------------------------------------------\n${localRes.log}`,
-        vcd: null,
-        actualOutputs: localRes.actualOutputs || [],
-        comparisons: [],
-        mismatches: localRes.mismatches || 0,
-        totalSamples: expected.length
-      };
-    }
+    const tb = generateTestbench(info, lesson, userTop);
+    const files = [
+      ...getHelperDependencies(userCode).map(d => ({ name: d.name, src: d.code })),
+      { name: 'design.v', src: userCode },
+      { name: 'reference.v', src: ref.code },
+      { name: 'tb.v', src: tb }
+    ];
+    const r = await this.runWorker(files, onProgress);
 
+    if (r.status === 'Compile Error') return this.compileError(r.logs, explainCompileError(r.logs, userTop), info);
+    if (!r.success) {
+      return { engine: 'Icarus Verilog (WASM)', isWasm: true, passed: false, status: r.status === 'Timeout' ? 'Timeout' : 'Engine Error', log: r.logs || '', vcd: null, rows: [], info, notes, mismatches: 0, totalSamples: 0 };
+    }
+    const parsed = parseTbOutput(r.logs, info);
+    const done = parsed.done;
+    const passed = !!done && done.errors === 0 && !parsed.timedOut;
+    const shownLog = [
+      r.compileWarnings ? '[compiler warnings]\n' + r.compileWarnings : '',
+      parsed.userLines.length ? parsed.userLines.join('\n') : '',
+      done ? `# ${done.samples} samples checked against the reference, ${done.errors} mismatching` : '# Simulation did not finish',
+      ...Object.entries(parsed.perOutput).filter(([, n]) => n > 0).map(([k, n]) => `#   ${k}: ${n} mismatching samples`)
+    ].filter(Boolean).join('\n');
     return {
-      engine: 'None',
-      isWasm: false,
-      passed: false,
-      status: 'Error',
-      log: 'No simulation engine available.',
-      vcd: null,
-      actualOutputs: [],
-      comparisons: [],
-      mismatches: expected.length,
-      totalSamples: expected.length
+      engine: 'Icarus Verilog (WASM)', isWasm: true, passed,
+      status: passed ? 'Success' : (parsed.timedOut || !done ? 'Timeout' : 'Incorrect'),
+      log: shownLog, vcd: r.vcd, rows: parsed.rows, perOutput: parsed.perOutput, info, notes,
+      mismatches: done ? done.errors : 0, totalSamples: done ? done.samples : 0, truthTable: !info.sequential && !info.inputs.some(p => p.role === 'clock') && info.inputs.reduce((s, p) => s + p.w, 0) <= TB_TRUTH_TABLE_BITS
     };
   }
 
-  async testSolution(userCode, lesson, onProgress) {
-    return this.simulate(userCode, lesson, onProgress);
+  compileError(log, hints, info) {
+    return { engine: 'Icarus Verilog (WASM)', isWasm: true, passed: false, status: 'Compile Error', log, hints: hints || [], vcd: null, rows: [], info, notes: [], mismatches: 0, totalSamples: 0 };
   }
 
-  formatSimulationResult(simResult, expected) {
-    const rawLogs = simResult.logs || '';
-    const wasmHeader = `[Engine: Icarus Verilog WebAssembly (WASM - 100% Client-Side)]\n--------------------------------------------------------------\n`;
-    const logs = wasmHeader + rawLogs;
-    const actualOutputs = [];
-    let mismatches = 0;
-
-    // Parse SAMPLE lines from logs: SAMPLE 0: sum=0 cout=0
-    const sampleRegex = /SAMPLE\s+(\d+):\s*(.*)$/gm;
-    let match;
-    while ((match = sampleRegex.exec(rawLogs)) !== null) {
-      const idx = parseInt(match[1], 10);
-      const dataStr = match[2];
-      const sampleObj = {};
-      const pairs = dataStr.trim().split(/\s+/);
-      pairs.forEach(p => {
-        const [k, v] = p.split('=');
-        if (k && v !== undefined) {
-          sampleObj[k] = parseInt(v, 10);
-        }
-      });
-      actualOutputs[idx] = sampleObj;
-    }
-
-    const outputKeys = Object.keys(expected[0] || {}).filter(k => k !== 'time' && k !== 'in' && k !== 'd' && k !== 'a' && k !== 'b' && k !== 'sel' && k !== 'cin' && k !== 'clk' && k !== 'reset');
-    const mainKey = outputKeys[0] || 'q';
-
-    const comparisons = expected.map((exp, idx) => {
-      const act = actualOutputs[idx] || {};
-      let isMismatch = false;
-
-      for (const key of outputKeys) {
-        if (act[key] !== exp[key]) {
-          isMismatch = true;
-          break;
-        }
-      }
-
-      if (isMismatch) mismatches++;
-
-      return {
-        time: exp.time || (idx * 5),
-        in: exp.in !== undefined ? exp.in : (exp.d !== undefined ? exp.d : (exp.a !== undefined ? exp.a : 0)),
-        yours: act[mainKey] !== undefined ? act[mainKey] : 0,
-        ref: exp[mainKey] !== undefined ? exp[mainKey] : 0,
-        mismatch: isMismatch ? 1 : 0
-      };
-    });
-
-    const passed = simResult.passed && (mismatches === 0 || rawLogs.includes('ALL TESTS PASSED'));
-
-    return {
-      engine: 'Icarus Verilog WebAssembly (WASM)',
-      isWasm: true,
-      passed,
-      status: passed ? 'Success' : (simResult.status || 'Incorrect'),
-      log: logs,
-      vcd: simResult.vcd,
-      actualOutputs,
-      comparisons,
-      mismatches,
-      totalSamples: expected.length
-    };
-  }
+  testSolution(userCode, lesson, onProgress) { return this.simulate(userCode, lesson, onProgress); }
 }
 
 window.Simulator = new SimulationManager();
+// Code pasted from documents or chats can carry characters that Icarus rejects
+function normalizeSource(code) {
+  return String(code == null ? '' : code)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+    .replace(/[\u200b-\u200d\u2060\ufeff\u200e\u200f\u202a-\u202e]/g, '')
+    .replace(/[\u2018\u2019\u201b\u2032]/g, "'")
+    .replace(/[\u201c\u201d\u201f\u2033]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, '-');
+}
+
+window.SimHelpers = { normalizeSource, generateTestbench, parseTbOutput, buildReference, getHelperDependencies, describeDesign, explainCompileError };

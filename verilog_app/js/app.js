@@ -281,22 +281,42 @@ class AppRouter {
           <div id="hint-text" style="font-size: 0.9rem; color: var(--text-secondary);"></div>
         </div>
 
-        <!-- HDLBits Style Simulation Results Area -->
+        <!-- Live schematic (built from the code as you type) -->
+        <div class="card" style="padding: var(--space-sm); margin-bottom: var(--space-md);">
+          <details id="live-details" ${localStorage.getItem('vl_live_open') === '0' ? '' : 'open'}>
+            <summary style="cursor: pointer; font-weight: 600; padding: 4px 2px;">🔌 מעגל חי וסימולציה אינטראקטיבית</summary>
+            <div id="circuit-mount" style="margin-top: var(--space-sm);"></div>
+          </details>
+        </div>
+
+        <!-- Simulation results -->
         <div class="card" id="output-container" style="display: none; padding: var(--space-md);">
-          <!-- 1. ModelSim Console Terminal Box -->
-          <div class="modelsim-console" id="modelsim-log"></div>
-
-          <!-- 2. Status Banner -->
           <div id="status-banner" style="margin-bottom: var(--space-md);"></div>
-
-          <!-- 3. Timing Diagrams (Yours, Ref, Mismatch) -->
+          <div id="results-mount" style="margin-bottom: var(--space-md);"></div>
           <div id="waveform-mount" style="margin-bottom: var(--space-md);"></div>
-
-          <!-- 4. Circuit Diagram -->
-          <div id="circuit-mount"></div>
+          <details class="log-details"><summary>לוג הסימולטור (Icarus Verilog)</summary><div class="modelsim-console" id="modelsim-log"></div></details>
         </div>
       </div>
     `;
+
+    let refTop;
+    try { refTop = window.SimHelpers && lesson.solutionCode ? window.SimHelpers.buildReference(lesson).info.top : undefined; } catch (e) { refTop = undefined; }
+
+    // Mount Renderers
+    const waveformRenderer = window.WaveformRenderer ? new window.WaveformRenderer('waveform-mount') : null;
+    const circuitRenderer = window.CircuitRenderer ? new window.CircuitRenderer('circuit-mount') : null;
+    const resultsView = window.ResultsView ? new window.ResultsView('results-mount') : null;
+    const liveDetails = document.getElementById('live-details');
+    let liveTimer = null;
+    const renderLive = (code) => {
+      if (!circuitRenderer || !liveDetails || !liveDetails.open) return;
+      try { circuitRenderer.render(code, { top: refTop }); } catch (e) { console.error('Live schematic error', e); }
+    };
+    if (liveDetails) liveDetails.addEventListener('toggle', () => {
+      localStorage.setItem('vl_live_open', liveDetails.open ? '1' : '0');
+      if (liveDetails.open) renderLive(this.editorInstance ? this.editorInstance.getValue() : initialCode);
+      else if (circuitRenderer) circuitRenderer.stop();
+    });
 
     // Mount Code Editor
     if (window.VerilogEditor) {
@@ -304,13 +324,15 @@ class AppRouter {
         initialCode: initialCode,
         onChange: (code) => {
           window.Progress.saveUserCode(lesson.id, code);
+          clearTimeout(liveTimer);
+          liveTimer = setTimeout(() => renderLive(code), 700);
         }
       });
     }
+    renderLive(initialCode);
 
-    // Mount Renderers
-    const waveformRenderer = window.WaveformRenderer ? new window.WaveformRenderer('waveform-mount') : null;
-    const circuitRenderer = window.CircuitRenderer ? new window.CircuitRenderer('circuit-mount') : null;
+    const t2 = (he, en) => (window.i18n && window.i18n.lang === 'en') ? en : he;
+    const escT = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
     // Handle Run / Submit Simulation
     const handleSimulate = async () => {
@@ -323,103 +345,72 @@ class AppRouter {
       const statusBanner = document.getElementById('status-banner');
 
       if (outCard) outCard.style.display = 'block';
-      if (logBox) logBox.textContent = '# Compiling top_module.v with Icarus Verilog...\n# Running simulation...';
-      if (statusBanner) statusBanner.innerHTML = '';
-
-      // Clear previous timing diagram & schematic before run
+      if (logBox) logBox.textContent = '';
+      if (statusBanner) statusBanner.innerHTML = `<div class="sim-running"><span class="spinner"></span> <span id="sim-progress">${t2('מקמפל ומריץ סימולציה...', 'Compiling and simulating...')}</span></div>`;
       if (waveformRenderer) waveformRenderer.clear();
-      if (circuitRenderer) circuitRenderer.clear();
+      if (resultsView) resultsView.clear();
 
       try {
-        // Run Simulation with live progress tracking
-        const simFn = window.Simulator ? (window.Simulator.simulate || window.Simulator.testSolution) : null;
-        const result = simFn ? await simFn.call(window.Simulator, userCode, lesson, (statusMsg) => {
-          if (logBox) logBox.textContent = `# ${statusMsg}\n`;
-        }) : { passed: false, log: 'Simulator not loaded' };
+        const result = await window.Simulator.simulate(userCode, lesson, (msg) => {
+          const p = document.getElementById('sim-progress');
+          if (p) p.textContent = /Preprocess/.test(msg) ? t2('מעבד את הקוד...', 'Preprocessing...') : /Compil/.test(msg) ? t2('מקמפל עם Icarus Verilog...', 'Compiling with Icarus Verilog...') : /Running/.test(msg) ? t2('מריץ סימולציה ובודק מול הפתרון...', 'Simulating and checking against the reference...') : msg;
+        });
 
-        // 1. Render ModelSim / Icarus Verilog Console Output
-        if (logBox) logBox.textContent = result.log || '(no console output)';
+        if (logBox) logBox.textContent = result.log || '(no output)';
+        const logDetails = logBox ? logBox.closest('details') : null;
+        if (logDetails) logDetails.open = ['Compile Error', 'Engine Error', 'Timeout'].includes(result.status);
 
-        // 2. Render Engine Badge & HDLBits Status Banner
-        const engineBadge = `
-          <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 4px; font-size: 0.8rem; font-weight: 600; background: ${result.isWasm ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)'}; color: ${result.isWasm ? '#10b981' : '#f59e0b'}; margin-bottom: 12px; border: 1px solid ${result.isWasm ? '#10b981' : '#f59e0b'};">
-            ${result.isWasm ? '⚡ מנוע: Icarus Verilog WebAssembly (WASM — 100% Client-Side)' : '⚠️ מנוע: Local JavaScript Evaluator (Fallback)'}
-          </div>
-        `;
-
+        const badge = `<span class="engine-badge">⚡ Icarus Verilog · WebAssembly</span>`;
         if (result.passed) {
           window.Progress.completeLesson(lesson.id);
           const nextLessonId = lesson.id + 1;
           const nextLesson = (window.CURRICULUM || []).find(l => l.id === nextLessonId);
           const nextTarget = nextLesson ? `#lesson/${nextLessonId}` : '#lessons';
           statusBanner.innerHTML = `
-            <div style="margin-bottom: var(--space-md);">
-              ${engineBadge}
-              <h2 style="font-size: 1.5rem; font-weight: 800; color: #10b981; margin-bottom: 4px;">Status: Success! ✅</h2>
-              <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: var(--space-md);">
-                ${t('successMsg')}
-              </p>
+            <div class="sim-banner sim-ok">
+              ${badge}
+              <h2>✅ ${t2('הצלחה!', 'Success!')}</h2>
+              <p>${t2(`כל ${result.totalSamples} הדגימות תואמות לפתרון.`, `All ${result.totalSamples} samples match the reference.`)} ${t('successMsg')}</p>
               <button onclick="window.location.hash='${nextTarget}'" class="btn btn-primary btn-sm">${nextLesson ? t('nextLessonBtn') : t('navLessons')}</button>
-            </div>
-          `;
+            </div>`;
         } else if (result.status === 'Compile Error') {
           statusBanner.innerHTML = `
-            <div style="margin-bottom: var(--space-md);">
-              ${engineBadge}
-              <h2 style="font-size: 1.5rem; font-weight: 800; color: #ef4444; margin-bottom: 4px;">Status: Compile Error! ⚠️</h2>
-              <p style="font-size: 0.9rem; color: var(--text-secondary);">
-                Please check the syntax errors reported in the compiler log above.
-              </p>
-            </div>
-          `;
-        } else {
+            <div class="sim-banner sim-bad">
+              ${badge}
+              <h2>⚠️ ${t2('שגיאת קומפילציה', 'Compile error')}</h2>
+              <p>${t2('הקוד לא עבר קומפילציה. פרטים בלוג למטה.', 'The code did not compile. See the log below.')}</p>
+            </div>`;
+        } else if (result.status === 'Timeout' || result.status === 'Engine Error') {
           statusBanner.innerHTML = `
-            <div style="margin-bottom: var(--space-md);">
-              ${engineBadge}
-              <h2 style="font-size: 1.5rem; font-weight: 800; color: #ef4444; margin-bottom: 4px;">Status: Incorrect! ❌</h2>
-              <p style="font-size: 0.9rem; color: var(--text-secondary);">
-                Output has <strong>${result.mismatches !== undefined ? result.mismatches : 'some'}</strong> mismatches out of ${result.totalSamples || (lesson.expectedOutputs || []).length} samples. Check the timing diagram comparison below.
-              </p>
-            </div>
-          `;
+            <div class="sim-banner sim-bad">
+              ${badge}
+              <h2>⏱️ ${result.status === 'Timeout' ? t2('הסימולציה לא הסתיימה', 'Simulation did not finish') : t2('מנוע הסימולציה לא נטען', 'Simulation engine failed')}</h2>
+              <p>${escT((result.log || '').split('\n')[0])}</p>
+            </div>`;
+        } else {
+          const per = Object.entries(result.perOutput || {}).filter(([, n]) => n > 0).map(([k, n]) => `<code dir="ltr">${escT(k)}</code> (${n})`).join(', ');
+          statusBanner.innerHTML = `
+            <div class="sim-banner sim-bad">
+              ${badge}
+              <h2>❌ ${t2('הפלט לא תואם', 'Incorrect')}</h2>
+              <p>${t2(`${result.mismatches} מתוך ${result.totalSamples} דגימות שגויות`, `${result.mismatches} of ${result.totalSamples} samples mismatch`)}${per ? ` · ${t2('יציאות עם שגיאות', 'failing outputs')}: ${per}` : ''}. ${t2('השורות האדומות בטבלה ובגלים מראות איפה.', 'Red rows and waveform regions show where.')}</p>
+            </div>`;
         }
 
-        // 3. Render VCD Waveforms or HDLBits Timing Diagram
+        if (resultsView) resultsView.render(result);
         if (waveformRenderer) {
-          if (result.status !== 'Compile Error' && result.vcd) {
-            waveformRenderer.render(result.vcd);
-          } else if (result.status !== 'Compile Error' && result.comparisons && result.comparisons.length > 0) {
-            waveformRenderer.render(result.comparisons);
-          } else {
-            waveformRenderer.clear();
-          }
-        }
-
-        // 4. Render Dynamic Circuit Schematic Matching User Code
-        if (circuitRenderer) {
-          if (result.status !== 'Compile Error') {
-            circuitRenderer.render(userCode);
-          } else {
-            circuitRenderer.clear(true);
-          }
+          if (result.vcd && result.status !== 'Compile Error') waveformRenderer.render(result.vcd, result.info);
+          else waveformRenderer.clear();
         }
       } catch (err) {
         console.error('Simulation execution error:', err);
         if (logBox) logBox.textContent = `Error executing simulation:\n${err && err.message ? err.message : err}`;
-        if (statusBanner) {
-          statusBanner.innerHTML = `
-            <div style="margin-bottom: var(--space-md);">
-              <h2 style="font-size: 1.5rem; font-weight: 800; color: #ef4444; margin-bottom: 4px;">Status: Error! ⚠️</h2>
-              <p style="font-size: 0.9rem; color: var(--text-secondary);">${err && err.message ? err.message : err}</p>
-            </div>
-          `;
-        }
+        if (statusBanner) statusBanner.innerHTML = `<div class="sim-banner sim-bad"><h2>⚠️ ${t2('שגיאה', 'Error')}</h2><p>${escT(err && err.message ? err.message : err)}</p></div>`;
       } finally {
         if (runBtn) runBtn.disabled = false;
       }
 
-      // Smooth scroll into output container
-      outCard?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (outCard) outCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
 
     document.getElementById('run-btn')?.addEventListener('click', handleSimulate);

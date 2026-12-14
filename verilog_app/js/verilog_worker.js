@@ -122,76 +122,36 @@ async function runSimulation(vvpBytes) {
 }
 
 self.onmessage = async function(e) {
-  const { id, userCode, testbenchCode, dependencies = [], generation = '2012' } = e.data;
+  const { id, generation = '2012' } = e.data;
+  let files = e.data.files;
+  if (!files) { // legacy message shape
+    files = [...(e.data.dependencies || []).map(d => ({ name: d.name, src: d.code })),
+             { name: 'design.v', src: e.data.userCode || '' }, { name: 'tb.v', src: e.data.testbenchCode || '' }];
+  }
 
   try {
     self.postMessage({ id, type: 'status', message: 'Preprocessing Verilog sources...' });
+    const clean = files.filter(f => f && f.name && typeof f.src === 'string')
+                       .map(f => ({ name: f.name.endsWith('.v') ? f.name : f.name + '.v', src: sanitize(f.src) }));
+    const preprocessed = await runPreprocessing(clean);
 
-    const files = [];
+    self.postMessage({ id, type: 'status', message: 'Compiling with Icarus Verilog...' });
+    const comp = await runCompilation(preprocessed, generation);
 
-    // 1. Add all dependency helper modules (building blocks)
-    for (const dep of dependencies) {
-      if (dep && dep.name && dep.code) {
-        files.push({ name: dep.name.endsWith('.v') ? dep.name : `${dep.name}.v`, src: sanitize(dep.code) });
-      }
-    }
-
-    // 2. Add user design code
-    files.push({ name: 'design.v', src: sanitize(userCode) });
-
-    // 3. Add testbench code
-    files.push({ name: 'tb.v', src: sanitize(testbenchCode) });
-
-    const preprocessed = await runPreprocessing(files);
-
-    self.postMessage({ id, type: 'status', message: 'Compiling with Icarus Verilog WASM (SystemVerilog-2012)...' });
-    const compResult = await runCompilation(preprocessed, generation);
-
-    if (!compResult.vvp) {
-      self.postMessage({
-        id,
-        type: 'result',
-        success: false,
-        passed: false,
-        status: 'Compile Error',
-        logs: compResult.err || 'Compilation failed with syntax or elaboration errors.',
-        vcd: null
-      });
+    if (!comp.vvp) {
+      self.postMessage({ id, type: 'result', success: false, status: 'Compile Error',
+        logs: comp.err || 'Compilation failed with syntax or elaboration errors.', vcd: null });
       return;
     }
 
-    self.postMessage({ id, type: 'status', message: 'Running simulation with VVP runtime...' });
-    const simResult = await runSimulation(compResult.vvp);
+    self.postMessage({ id, type: 'status', message: 'Running simulation...' });
+    const sim = await runSimulation(comp.vvp);
 
-    const fullLogs = [
-      compResult.err ? `[COMPILER WARNINGS]\n${compResult.err}\n` : '',
-      simResult.out
-    ].filter(Boolean).join('\n');
-
-    // Parse pass/fail status
-    const hasFailKeyword = /\[TEST FAILED\]|FAIL|MISMATCH|Error:|error:/i.test(simResult.out) && !/Errors:\s*0/i.test(simResult.out);
-    const hasPassKeyword = /ALL TESTS PASSED|\[TEST PASSED\]|Verification Successful|PASSED/i.test(simResult.out);
-    const passed = hasPassKeyword && !hasFailKeyword;
-
-    self.postMessage({
-      id,
-      type: 'result',
-      success: true,
-      passed,
-      status: passed ? 'Success' : 'Incorrect',
-      logs: fullLogs,
-      vcd: simResult.vcd
-    });
-
+    // Pass/fail is decided by the caller from the test bench's own counters.
+    self.postMessage({ id, type: 'result', success: true, status: 'Done',
+      logs: sim.out, compileWarnings: comp.err || '', vcd: sim.vcd });
   } catch (err) {
-    self.postMessage({
-      id,
-      type: 'result',
-      success: false,
-      passed: false,
-      status: 'Engine Error',
-      logs: `Simulation Worker Error:\n${err && err.message ? err.message : err}`,
-      vcd: null
-    });
+    self.postMessage({ id, type: 'result', success: false, status: 'Engine Error',
+      logs: `Simulation engine error:\n${err && err.message ? err.message : err}`, vcd: null });
   }
 };
