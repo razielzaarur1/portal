@@ -5,3 +5,6 @@ data
 .dockerignore
 Dockerfile
 docker-compose.yml
+
+# GitHub Pages demo, not part of the server image
+demo
