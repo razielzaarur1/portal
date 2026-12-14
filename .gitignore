@@ -2,3 +2,11 @@ node_modules/
 database.sqlite
 .env
 .DS_Store
+
+# Runtime data and personal information: never commit
+data/
+*.db
+*.sqlite
+*.sqlite-*
+students_backup.json
+stack.env

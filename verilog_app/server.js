@@ -243,7 +243,11 @@ ${cleanErr.trim()}
   }
 
   // Serve static files for frontend
-  let filePath = path.join(PUBLIC_DIR, req.url === '/' ? 'index.html' : req.url);
+  let urlPath;
+  try { urlPath = decodeURIComponent((req.url || '/').split('?')[0]); } catch (e) { res.writeHead(400); res.end(); return; }
+  let filePath = path.join(PUBLIC_DIR, urlPath === '/' ? 'index.html' : urlPath);
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) { res.writeHead(403); res.end(); return; }
+  if (/(^|[\\/])(server\.js|Dockerfile|docker-compose\.yml)$/i.test(filePath)) { res.writeHead(403); res.end(); return; }
   const extname = path.extname(filePath);
   let contentType = 'text/html';
 

@@ -20,6 +20,26 @@ app.use(helmet({
     crossOriginEmbedderPolicy: false
 }));
 
+// Normalize and validate URL paths before any route or static handler sees them.
+// Blocks encoded / double-slash / dot-segment tricks that bypassed the blocklist below.
+app.use((req, res, next) => {
+    req.url = req.url.replace(/^[^?]*/, m => m.replace(/\/{2,}/g, '/'));
+    let p, q;
+    try {
+        p = decodeURIComponent(req.path);
+        q = decodeURIComponent(String(req.query.path || ''));
+    } catch (e) { return res.sendStatus(400); }
+    const bad = s => s.includes('\\') || s.includes('\0') || s.split('/').some(x => x === '.' || x === '..');
+    if (bad(p) || bad(q) || p.includes('//')) return res.sendStatus(400);
+    if (/^\/studies/i.test(p) && !/^\/studies\//i.test(req.path)) return res.sendStatus(403);
+    if (/^\/(data|node_modules)(\/|$)/i.test(p) || /\/\./.test(p) ||
+        /\/(server|recordings|temp|add_course_buttons|update\w*|inject_\w+)\.js$/i.test(p) ||
+        /\/(students_backup\.json|portal\.db|package(-lock)?\.json|docker-compose[\w.]*\.yml|dockerfile|caddyfile|stack\.env)$/i.test(p)) {
+        return res.sendStatus(403);
+    }
+    next();
+});
+
 // Block access to sensitive files
 app.use((req, res, next) => {
     const blocked = [
@@ -43,6 +63,11 @@ const authLimiter = rateLimit({
     max: 10,
     message: { error: 'Too many login attempts, please try again later' }
 });
+
+const writeLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false });
+const uploadLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 40, standardHeaders: true, legacyHeaders: false });
+app.use(['/api/chat', '/api/track', '/api/drive/propose-folder', '/api/compile'], (req, res, next) => req.method === 'POST' ? writeLimiter(req, res, next) : next());
+app.use(['/api/drive/propose-file', '/api/share-target'], uploadLimiter);
 
 // Ensure data directory exists
 const dataDir = path.join(__dirname, 'data');
@@ -225,6 +250,8 @@ function getAdminTZList() {
     return raw.split(',').map(s => s.trim()).filter(Boolean);
 }
 
+const EXCL_TZ = (getAdminTZList()[0] || '').replace(/\D/g, '');
+
 function isAdminTZ(tz) {
     return getAdminTZList().includes(tz);
 }
@@ -254,6 +281,38 @@ function requireAdmin(req, res, next) {
         return res.status(401).json({ error: 'Session expired' });
     }
     next();
+}
+
+function hasValidAdminSession(req) {
+    const sid = req.headers['x-admin-session'] || '';
+    const s = sid && adminSessions[sid];
+    return !!(s && s.approved && Date.now() - s.ts <= 60 * 60 * 1000);
+}
+
+// Stateless "edit token" (survives restarts): issued after the edit password or an admin session.
+const EDIT_TOKEN_TTL = 12 * 60 * 60 * 1000;
+const EDIT_TOKEN_SECRET = (process.env.EDIT_PASSWORD || process.env.ADMIN_PASSWORD)
+    ? crypto.createHash('sha256').update('edit-token|' + (process.env.EDIT_PASSWORD || '') + '|' + (process.env.ADMIN_PASSWORD || '')).digest()
+    : crypto.randomBytes(32);
+
+function makeEditToken() {
+    const exp = String(Date.now() + EDIT_TOKEN_TTL);
+    return exp + '.' + crypto.createHmac('sha256', EDIT_TOKEN_SECRET).update(exp).digest('hex');
+}
+
+function isValidEditToken(token) {
+    if (typeof token !== 'string' || !token.includes('.')) return false;
+    const [exp, sig] = token.split('.');
+    if (!/^\d+$/.test(exp) || Number(exp) < Date.now()) return false;
+    const expected = crypto.createHmac('sha256', EDIT_TOKEN_SECRET).update(exp).digest('hex');
+    return timingSafeCompare(sig || '', expected);
+}
+
+// Admin privileges in drive/share routes: admin TZ AND a real credential (not the TZ alone).
+function isAdminRequest(req, tz) {
+    if (!isAdminTZ(tz)) return false;
+    if (hasValidAdminSession(req)) return true;
+    return isValidEditToken(req.headers['x-edit-token'] || req.query.et || '');
 }
 
 // Server-Sent Events (SSE) Setup
@@ -723,6 +782,10 @@ function generateVerilogTestbench(userCode, expectedOutputs) {
 
 
 app.post('/api/compile', (req, res) => {
+  // Disabled: it ran user-supplied Verilog (with file I/O) on the server. VeriLearn uses the in-browser WASM engine.
+  if (process.env.ENABLE_SERVER_COMPILE !== 'true') {
+    return res.status(410).json({ compileError: true, log: '# Server-side compile is disabled. Use the in-browser engine.' });
+  }
   try {
     const payload = req.body || {};
     const userCode = payload.userCode || '';
@@ -1107,7 +1170,7 @@ app.get('/api/drive/list', async (req, res) => {
         let queryPath = req.query.path || '/';
         const tz = req.query.tz || '';
         const editMode = req.query.editMode === 'true';
-        const isAdmin = isAdminTZ(tz);
+        const isAdmin = isAdminRequest(req, tz);
         const shareToken = req.query.share || '';
 
         let sharedFolder = null;
@@ -1303,7 +1366,7 @@ app.get('/studies/*', async (req, res) => {
     try {
         const reqPath = decodeURIComponent(req.path.substring(8)); // remove '/studies'
         const tz = req.query.tz || '';
-        const isAdmin = isAdminTZ(tz);
+        const isAdmin = isAdminRequest(req, tz);
         const shareToken = req.query.share || '';
         
         let sharedFolder = null;
@@ -1411,16 +1474,20 @@ app.post('/api/auth/edit-password', authLimiter, (req, res) => {
         return res.status(500).json({ error: 'EDIT_PASSWORD not configured' });
     }
     if (timingSafeCompare(password, editPassword)) {
-        return res.json({ success: true });
+        return res.json({ success: true, token: makeEditToken() });
     }
     return res.status(401).json({ error: 'wrong_password' });
+});
+
+app.post('/api/auth/edit-token', requireAdmin, (req, res) => {
+    res.json({ token: makeEditToken() });
 });
 
 app.get('/api/drive/download-zip', async (req, res) => {
     try {
         let reqPath = decodeURIComponent(req.query.path || '/');
         const tz = req.query.tz || '';
-        const isAdmin = isAdminTZ(tz);
+        const isAdmin = isAdminRequest(req, tz);
         const shareToken = req.query.share || '';
         
         let sharedFolder = null;
@@ -1479,9 +1546,10 @@ app.get('/api/drive/download-zip', async (req, res) => {
                 current = current.substring(0, lastSlash);
             }
             if (!permission || permission.visibility === 'inherit') return true;
-            if (permission.visibility === 'public') return true;
-            if (permission.visibility === 'private') return false;
-            if (permission.visibility === 'restricted') return permission.users.includes(tz);
+            if (permission.visibility === 'none') return false;
+            if (permission.visibility === 'everyone') return true;
+            if (permission.visibility === 'only') return permission.users.includes(tz);
+            if (permission.visibility === 'except') return !permission.users.includes(tz);
             return true;
         }
 
@@ -1591,12 +1659,12 @@ const telegramState = {}; // tz -> { action: 'reply_student', tz }
 
 function handleTelegramMessage(msg, token) {
     console.log("Received Telegram message:", msg.text, "Message ID:", msg.message_id);
-    console.log("Telegram msg JSON:", JSON.stringify(msg));
     if (msg.reply_to_message) {
         console.log("This is a reply to message ID:", msg.reply_to_message.message_id);
         console.log("Current pending logins map:", global.adminPendingLogins);
     }
     
+    if (!isTrustedTelegramChat(msg.chat, msg.from)) return;
     if (!msg.text) return;
     const text = msg.text;
     const chatId = msg.chat.id;
@@ -1734,8 +1802,15 @@ function handleTelegramMessage(msg, token) {
     }
 }
 
+function isTrustedTelegramChat(chat, from) {
+    const allowed = String(process.env.TELEGRAM_CHAT_ID || '').trim();
+    if (!allowed) return false;
+    return String(chat && chat.id) === allowed || String(from && from.id) === allowed;
+}
+
 function handleTelegramCallback(cb, token) {
-    const cbData = cb.data;
+    if (!cb.message || !isTrustedTelegramChat(cb.message.chat, cb.from)) return;
+    const cbData = cb.data || '';
     const chatId = cb.message.chat.id;
     const msgId = cb.message.message_id;
     
@@ -2159,8 +2234,8 @@ app.post('/api/track', express.json(), (req, res) => {
 app.get('/api/admin/stats', requireAdmin, (req, res) => {
     // Only return data, admin UI checks auth
     db.all(`SELECT path, COUNT(*) as views FROM page_views GROUP BY path ORDER BY views DESC LIMIT 10`, [], (err, popularPages) => {
-        db.all(`SELECT tz, COUNT(*) as views FROM page_views WHERE tz != 'REDACTED_ID' GROUP BY tz ORDER BY views DESC LIMIT 5`, [], (err, activeStudents) => {
-            db.all(`SELECT uploader_tz as tz, uploader_name as name, COUNT(*) as uploads FROM file_metadata WHERE uploader_tz != 'REDACTED_ID' GROUP BY uploader_tz ORDER BY uploads DESC LIMIT 5`, [], (err, topUploaders) => {
+        db.all(`SELECT tz, COUNT(*) as views FROM page_views WHERE tz != '${EXCL_TZ}' GROUP BY tz ORDER BY views DESC LIMIT 5`, [], (err, activeStudents) => {
+            db.all(`SELECT uploader_tz as tz, uploader_name as name, COUNT(*) as uploads FROM file_metadata WHERE uploader_tz != '${EXCL_TZ}' GROUP BY uploader_tz ORDER BY uploads DESC LIMIT 5`, [], (err, topUploaders) => {
                 
                 // Get real names for active students
                 const stats = { popularPages: popularPages || [], activeStudents: [], topUploaders: topUploaders || [] };
@@ -2223,35 +2298,35 @@ app.get('/api/admin/advanced-stats', requireAdmin, (req, res) => {
     // ----- USERS & ENGAGEMENT -----
     const usersQueries = [
         { key: 'total', sql: "SELECT COUNT(*) as count FROM students WHERE blocked=0" },
-        { key: 'dau', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'", params: [now - DAY] },
-        { key: 'wau', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'", params: [now - WEEK] },
-        { key: 'mau', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'", params: [now - MONTH] },
-        { key: 'inactive30', sql: "SELECT COUNT(DISTINCT tz) as count FROM students WHERE tz NOT IN (SELECT DISTINCT tz FROM page_views WHERE timestamp > ?) AND tz != 'REDACTED_ID' AND blocked=0", params: [now - 30 * DAY] },
-        { key: 'byYear', sql: "SELECT year, COUNT(*) as count FROM students WHERE blocked=0 AND tz != 'REDACTED_ID' GROUP BY year ORDER BY year" },
-        { key: 'newThisWeek', sql: "SELECT COUNT(*) as count FROM students WHERE joined_at > ? AND tz != 'REDACTED_ID'", params: [now - WEEK] },
-        { key: 'newThisMonth', sql: "SELECT COUNT(*) as count FROM students WHERE joined_at > ? AND tz != 'REDACTED_ID'", params: [now - MONTH] },
-        { key: 'peakHours', sql: "SELECT CAST(ROUND((timestamp / 3600000) % 24) AS INTEGER) as hour, COUNT(*) as views FROM page_views WHERE tz != 'REDACTED_ID' GROUP BY hour ORDER BY views DESC LIMIT 5" },
-        { key: 'topStudents', sql: "SELECT tz, COUNT(*) as views FROM page_views WHERE tz != 'REDACTED_ID' AND timestamp > ? GROUP BY tz ORDER BY views DESC LIMIT 10", params: [now - MONTH] },
-        { key: 'realtime', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'", params: [now - 5 * 60 * 1000] },
-        { key: 'joinedByMonth', sql: "SELECT strftime('%Y-%m', datetime(joined_at/1000, 'unixepoch')) as month, COUNT(*) as count FROM students WHERE joined_at > 0 AND tz != 'REDACTED_ID' GROUP BY month ORDER BY month DESC LIMIT 6" },
+        { key: 'dau', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'", params: [now - DAY] },
+        { key: 'wau', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'", params: [now - WEEK] },
+        { key: 'mau', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'", params: [now - MONTH] },
+        { key: 'inactive30', sql: "SELECT COUNT(DISTINCT tz) as count FROM students WHERE tz NOT IN (SELECT DISTINCT tz FROM page_views WHERE timestamp > ?) AND tz != '" + EXCL_TZ + "' AND blocked=0", params: [now - 30 * DAY] },
+        { key: 'byYear', sql: "SELECT year, COUNT(*) as count FROM students WHERE blocked=0 AND tz != '" + EXCL_TZ + "' GROUP BY year ORDER BY year" },
+        { key: 'newThisWeek', sql: "SELECT COUNT(*) as count FROM students WHERE joined_at > ? AND tz != '" + EXCL_TZ + "'", params: [now - WEEK] },
+        { key: 'newThisMonth', sql: "SELECT COUNT(*) as count FROM students WHERE joined_at > ? AND tz != '" + EXCL_TZ + "'", params: [now - MONTH] },
+        { key: 'peakHours', sql: "SELECT CAST(ROUND((timestamp / 3600000) % 24) AS INTEGER) as hour, COUNT(*) as views FROM page_views WHERE tz != '" + EXCL_TZ + "' GROUP BY hour ORDER BY views DESC LIMIT 5" },
+        { key: 'topStudents', sql: "SELECT tz, COUNT(*) as views FROM page_views WHERE tz != '" + EXCL_TZ + "' AND timestamp > ? GROUP BY tz ORDER BY views DESC LIMIT 10", params: [now - MONTH] },
+        { key: 'realtime', sql: "SELECT COUNT(DISTINCT tz) as count FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'", params: [now - 5 * 60 * 1000] },
+        { key: 'joinedByMonth', sql: "SELECT strftime('%Y-%m', datetime(joined_at/1000, 'unixepoch')) as month, COUNT(*) as count FROM students WHERE joined_at > 0 AND tz != '" + EXCL_TZ + "' GROUP BY month ORDER BY month DESC LIMIT 6" },
     ];
 
     // ----- DRIVE / FILES -----
     const driveQueries = [
         { key: 'totalFiles', sql: "SELECT COUNT(*) as count FROM file_metadata" },
-        { key: 'topUploaders', sql: "SELECT uploader_tz as tz, uploader_name as name, COUNT(*) as uploads FROM file_metadata WHERE uploader_tz != 'REDACTED_ID' GROUP BY uploader_tz ORDER BY uploads DESC LIMIT 10" },
+        { key: 'topUploaders', sql: "SELECT uploader_tz as tz, uploader_name as name, COUNT(*) as uploads FROM file_metadata WHERE uploader_tz != '" + EXCL_TZ + "' GROUP BY uploader_tz ORDER BY uploads DESC LIMIT 10" },
         { key: 'fileTypes', sql: "SELECT LOWER(SUBSTR(path, INSTR(path, '.') + 1)) as ext, COUNT(*) as count FROM file_metadata GROUP BY ext ORDER BY count DESC LIMIT 8" },
         { key: 'recentUploads', sql: "SELECT COUNT(*) as count FROM file_metadata WHERE timestamp > ?", params: [now - WEEK] },
-        { key: 'topDownloads', sql: "SELECT path, COUNT(*) as count FROM file_downloads WHERE tz != 'REDACTED_ID' GROUP BY path ORDER BY count DESC LIMIT 10" },
-        { key: 'totalDownloads', sql: "SELECT COUNT(*) as count FROM file_downloads WHERE tz != 'REDACTED_ID'" },
-        { key: 'downloadsThisWeek', sql: "SELECT COUNT(*) as count FROM file_downloads WHERE timestamp > ? AND tz != 'REDACTED_ID'", params: [now - WEEK] },
-        { key: 'topDownloaders', sql: "SELECT fd.tz, s.name, COUNT(*) as count FROM file_downloads fd LEFT JOIN students s ON fd.tz = s.tz WHERE fd.tz != 'REDACTED_ID' GROUP BY fd.tz ORDER BY count DESC LIMIT 5" },
+        { key: 'topDownloads', sql: "SELECT path, COUNT(*) as count FROM file_downloads WHERE tz != '" + EXCL_TZ + "' GROUP BY path ORDER BY count DESC LIMIT 10" },
+        { key: 'totalDownloads', sql: "SELECT COUNT(*) as count FROM file_downloads WHERE tz != '" + EXCL_TZ + "'" },
+        { key: 'downloadsThisWeek', sql: "SELECT COUNT(*) as count FROM file_downloads WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'", params: [now - WEEK] },
+        { key: 'topDownloaders', sql: "SELECT fd.tz, s.name, COUNT(*) as count FROM file_downloads fd LEFT JOIN students s ON fd.tz = s.tz WHERE fd.tz != '" + EXCL_TZ + "' GROUP BY fd.tz ORDER BY count DESC LIMIT 5" },
         { key: 'neverDownloaded', sql: "SELECT COUNT(*) as count FROM file_metadata WHERE path NOT IN (SELECT DISTINCT path FROM file_downloads)" },
     ];
 
     // ----- GRADE CALC -----
     const gradeQueries = [
-        { key: 'allGrades', sql: "SELECT tz, grades FROM students WHERE grades IS NOT NULL AND grades != '' AND tz != 'REDACTED_ID'" },
+        { key: 'allGrades', sql: "SELECT tz, grades FROM students WHERE grades IS NOT NULL AND grades != '' AND tz != '" + EXCL_TZ + "'" },
         { key: 'gradeChangesByDate', sql: "SELECT strftime('%Y-%m-%d', datetime(timestamp/1000, 'unixepoch', '+3 hours')) as date, COUNT(*) as changes FROM grade_changes GROUP BY date ORDER BY changes DESC LIMIT 10" },
         { key: 'gradeChangesByCourse', sql: "SELECT course_id, COUNT(*) as changes FROM grade_changes GROUP BY course_id ORDER BY changes DESC LIMIT 10" },
     ];
@@ -2407,31 +2482,31 @@ app.get('/api/admin/stat-users/:type', requireAdmin, (req, res) => {
     
     switch (type) {
         case 'realtime':
-            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'";
+            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'";
             params = [now - 5 * 60 * 1000];
             break;
         case 'dau':
-            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'";
+            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'";
             params = [now - DAY];
             break;
         case 'wau':
-            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'";
+            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'";
             params = [now - 7 * DAY];
             break;
         case 'mau':
-            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != 'REDACTED_ID'";
+            sql = "SELECT DISTINCT tz FROM page_views WHERE timestamp > ? AND tz != '" + EXCL_TZ + "'";
             params = [now - 30 * DAY];
             break;
         case 'inactive30':
-            sql = "SELECT tz FROM students WHERE tz NOT IN (SELECT DISTINCT tz FROM page_views WHERE timestamp > ?) AND tz != 'REDACTED_ID' AND blocked=0";
+            sql = "SELECT tz FROM students WHERE tz NOT IN (SELECT DISTINCT tz FROM page_views WHERE timestamp > ?) AND tz != '" + EXCL_TZ + "' AND blocked=0";
             params = [now - 30 * DAY];
             break;
         case 'newWeek':
-            sql = "SELECT tz FROM students WHERE joined_at > ? AND tz != 'REDACTED_ID'";
+            sql = "SELECT tz FROM students WHERE joined_at > ? AND tz != '" + EXCL_TZ + "'";
             params = [now - 7 * DAY];
             break;
         case 'newMonth':
-            sql = "SELECT tz FROM students WHERE joined_at > ? AND tz != 'REDACTED_ID'";
+            sql = "SELECT tz FROM students WHERE joined_at > ? AND tz != '" + EXCL_TZ + "'";
             params = [now - 30 * DAY];
             break;
         case 'bit':
@@ -2444,7 +2519,7 @@ app.get('/api/admin/stat-users/:type', requireAdmin, (req, res) => {
             break;
         case 'total':
         default:
-            sql = "SELECT tz FROM students WHERE blocked=0 AND tz != 'REDACTED_ID'";
+            sql = "SELECT tz FROM students WHERE blocked=0 AND tz != '" + EXCL_TZ + "'";
             params = [];
             break;
     }
@@ -2544,7 +2619,7 @@ app.get('/api/admin/user-activity/:tz', requireAdmin, (req, res) => {
 });
 
 app.get('/api/admin/grades-overview', requireAdmin, (req, res) => {
-    db.all("SELECT tz, name, year, grades FROM students WHERE tz != 'REDACTED_ID'", [], (err, students) => {
+    db.all("SELECT tz, name, year, grades FROM students WHERE tz != '" + EXCL_TZ + "'", [], (err, students) => {
         if (err || !students) return res.status(500).json({ error: "Database error" });
         
         const result = students.map(s => {
@@ -2615,7 +2690,8 @@ app.get('/api/shared-files/:token', (req, res) => {
 // ==========================================
 
 
-const FORBIDDEN_EXTENSIONS = ['.exe', '.bat', '.cmd', '.vbs', '.js', '.sh', '.bin', '.com', '.msi', '.scr'];
+const FORBIDDEN_EXTENSIONS = ['.exe', '.bat', '.cmd', '.vbs', '.js', '.sh', '.bin', '.com', '.msi', '.scr',
+    '.html', '.htm', '.xhtml', '.svg', '.mht', '.mhtml', '.php', '.ps1', '.jar', '.hta'];
 
 async function runQuickScan(filePath, originalName) {
     const ext = require('path').extname(originalName).toLowerCase();
@@ -2877,7 +2953,12 @@ app.get('/api/chat/:tz/unread', (req, res) => {
 
 app.post('/api/chat/:tz', (req, res) => {
     const tz = req.params.tz;
-    const { message, sender } = req.body; // sender: 'student' or 'admin'
+    const { message } = req.body;
+    // sender is decided by the server: 'admin' only with a valid admin session
+    const sender = (req.body.sender === 'admin' && hasValidAdminSession(req)) ? 'admin' : 'student';
+    if (typeof message !== 'string' || !message.trim() || message.length > 5000) {
+        return res.status(400).json({ error: 'Invalid message' });
+    }
     
     db.get("SELECT name, chat_blocked FROM students WHERE tz = ?", [tz], (err, student) => {
         if (!student) return res.status(404).json({ error: 'Student not found' });
@@ -2922,7 +3003,7 @@ app.post('/api/students/:tz/block-chat', requireAdmin, (req, res) => {
 
 app.post('/api/drive/share', (req, res) => {
     const { tz, path: itemPath, bypassRules, requireAuth } = req.body;
-    if (!isAdminTZ(tz)) {
+    if (!isAdminRequest(req, tz)) {
         return res.status(403).json({ error: "Access denied: Admins only" });
     }
     const token = crypto.randomBytes(16).toString('hex');
@@ -2937,7 +3018,7 @@ app.post('/api/drive/share', (req, res) => {
 
 app.get('/api/drive/shares', (req, res) => {
     const { tz, path: itemPath } = req.query;
-    if (!isAdminTZ(tz)) {
+    if (!isAdminRequest(req, tz)) {
         return res.status(403).json({ error: "Access denied" });
     }
     db.all("SELECT * FROM public_shares WHERE path = ? ORDER BY created_at DESC", [itemPath], (err, rows) => {
@@ -2948,7 +3029,7 @@ app.get('/api/drive/shares', (req, res) => {
 
 app.get('/api/drive/all-shares', (req, res) => {
     const { tz } = req.query;
-    if (!isAdminTZ(tz)) {
+    if (!isAdminRequest(req, tz)) {
         return res.status(403).json({ error: "Access denied" });
     }
     db.all("SELECT * FROM public_shares ORDER BY created_at DESC", [], (err, rows) => {
@@ -2960,7 +3041,7 @@ app.get('/api/drive/all-shares', (req, res) => {
 app.delete('/api/drive/share/:id', (req, res) => {
     const { tz } = req.query;
     const shareId = req.params.id;
-    if (!isAdminTZ(tz)) {
+    if (!isAdminRequest(req, tz)) {
         return res.status(403).json({ error: "Access denied" });
     }
     db.run("DELETE FROM public_shares WHERE id = ?", [shareId], function(err) {

@@ -592,7 +592,7 @@
                         return;
                     }
                     
-                    document.getElementById('user-greeting').innerHTML = `<i class="fas fa-user-circle"></i> שלום, ${data.name}`;
+                    document.getElementById('user-greeting').innerHTML = `<i class="fas fa-user-circle"></i> שלום, ${String(data.name ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}`;
                     document.getElementById('auth-main-btn').style.display = 'inline-block';
                     document.getElementById('settings-main-btn').style.display = 'inline-block';
                     document.getElementById('login-modal').style.display = 'none';

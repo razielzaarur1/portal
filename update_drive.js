@@ -9,7 +9,7 @@ if (startIdx !== -1 && endIdx !== -1) {
   const newApp = `
         function App() {
           const tz = localStorage.getItem('student_tz') || '';
-          const isAdmin = tz === 'REDACTED_ID';
+          const isAdmin = false; // admin is decided by the server (ADMIN_TZ env)
           
           const [files, setFiles] = useState([]);
           const [loading, setLoading] = useState(false);

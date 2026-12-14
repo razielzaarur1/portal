@@ -698,6 +698,14 @@
     let pollInterval = null;
     let loginTimeout = null;
 
+    // Escape user-controlled text before putting it into innerHTML
+    function esc(v) {
+        return String(v ?? '').replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));
+    }
+
+    // Safe argument for inline onclick="fn(...)" handlers
+    function jsArg(v) { return esc(JSON.stringify(String(v ?? ''))); }
+
     // Helper to build admin headers
     function adminHeaders(extra = {}) {
         const sid = sessionStorage.getItem('adminSessionId') || '';
@@ -917,13 +925,13 @@
         // ---- FILE TYPES BARS ----
         const extBars = renderBars(dr.fileTypes || [], r => {
             const extIcons = {pdf:'📄',docx:'📝',doc:'📝',pptx:'📊',ppt:'📊',xlsx:'📈',xls:'📈',zip:'📦',jpg:'🖼️',png:'🖼️',mp4:'🎬',py:'🐍',c:'💻',cpp:'💻',txt:'📃'};
-            return `${extIcons[r.ext]||'📁'} .${r.ext}`;
+            return `${extIcons[r.ext]||'📁'} .${esc(r.ext)}`;
         }, r => r.count, 'green');
 
         // ---- TOP DOWNLOADS ----
         const topDlList = renderList(
             (dr.topDownloads || []).map(r => ({ ...r, shortName: r.path.split('/').pop() })),
-            r => `<span title="${r.path}">${r.shortName}</span>`,
+            r => `<span title="${esc(r.path)}">${esc(r.shortName)}</span>`,
             r => `${r.count} הורדות`,
             'color:#059669'
         );
@@ -940,7 +948,7 @@
         // ---- TOP MSG STUDENTS ----
         const topMsgList = renderList(
             ch.topStudentsMsgs || [],
-            r => r.name || r.tz,
+            r => esc(r.name || r.tz),
             r => `${r.count} הודעות`,
             'color:#d97706'
         );
@@ -958,7 +966,7 @@
                     <div class="adv-list-item" style="padding: 7px 0; border-bottom: 1px solid #f1f5f9;">
                         <span style="background:${tagBg};color:${tagColor};font-weight:700;font-size:0.75rem;padding:2px 8px;border-radius:6px;min-width:65px;text-align:center;display:inline-block;">${tagText}</span>
                         <div style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;font-size:0.85rem;">
-                            ${r.name ? `${r.name} <span style="font-size:0.75rem;color:var(--muted);font-weight:normal;">(${r.tz})</span>` : (r.tz || 'אנונימי')}
+                            ${r.name ? `${esc(r.name)} <span style="font-size:0.75rem;color:var(--muted);font-weight:normal;">(${esc(r.tz)})</span>` : esc(r.tz || 'אנונימי')}
                         </div>
                         <div style="font-size:0.75rem;color:var(--muted);direction:ltr;font-family:monospace;">${timeStr}</div>
                     </div>
@@ -1012,7 +1020,7 @@
                     <div>
                         <div class="adv-sub-title"><i class="fas fa-trophy"></i> הסטודנטים הפעילים ביותר החודש</div>
                         <div class="adv-list">
-                            ${renderList(u.topStudents || [], r => r.name, r => `${r.views} צפיות`, 'color:#2563eb')}
+                            ${renderList(u.topStudents || [], r => esc(r.name), r => `${r.views} צפיות`, 'color:#2563eb')}
                         </div>
                     </div>
 
@@ -1053,7 +1061,7 @@
                     <div>
                         <div class="adv-sub-title"><i class="fas fa-crown"></i> התורמים המובילים</div>
                         <div class="adv-list">
-                            ${renderList(dr.topUploaders || [], r => r.name || r.tz, r => `${r.uploads} קבצים`, 'color:#059669')}
+                            ${renderList(dr.topUploaders || [], r => esc(r.name || r.tz), r => `${r.uploads} קבצים`, 'color:#059669')}
                         </div>
                     </div>
 
@@ -1062,7 +1070,7 @@
                     <div>
                         <div class="adv-sub-title"><i class="fas fa-cloud-download-alt"></i> המורידים הכי פעילים</div>
                         <div class="adv-list">
-                            ${renderList(dr.topDownloaders || [], r => r.name || r.tz, r => `${r.count} הורדות`, 'color:#0891b2')}
+                            ${renderList(dr.topDownloaders || [], r => esc(r.name || r.tz), r => `${r.count} הורדות`, 'color:#0891b2')}
                         </div>
                     </div>
 
@@ -1233,9 +1241,9 @@
         }
 
         document.getElementById('students-list').innerHTML = filtered.map(s => `
-            <div class="student-row ${s.blocked ? 'blocked-row' : ''}" id="row-${s.tz}">
+            <div class="student-row ${s.blocked ? 'blocked-row' : ''}" id="row-${esc(s.tz)}">
                 <div>
-                    <div class="student-name">${s.name || 'ללא שם'}</div>
+                    <div class="student-name">${esc(s.name || 'ללא שם')}</div>
                     <span class="badge ${s.blocked ? 'badge-blocked' : 'badge-active'}">
                         <i class="fas fa-${s.blocked ? 'ban' : 'check-circle'}"></i>
                         ${s.blocked ? 'חסום מערכת' : 'פעיל מערכת'}
@@ -1245,27 +1253,27 @@
                         ${s.chat_blocked ? 'צ\'אט חסום' : 'צ\'אט פעיל'}
                     </span>
                 </div>
-                <div class="student-tz">${s.tz}</div>
+                <div class="student-tz">${esc(s.tz)}</div>
                 <div>שנה ${YEAR_MAP[s.year] || s.year || '-'}</div>
                 <div>סמסטר ${s.semester === '1' ? "א'" : s.semester === '2' ? "ב'" : '-'}</div>
                 <div class="row-actions" style="display:flex; gap:5px; flex-wrap:wrap;">
                     ${s.blocked
-                        ? `<button class="action-btn btn-unblock" onclick="toggleBlock('${s.tz}', false)">
+                        ? `<button class="action-btn btn-unblock" onclick="toggleBlock(${jsArg(s.tz)}, false)">
                                <i class="fas fa-unlock"></i> שחרר מערכת
                            </button>`
-                        : `<button class="action-btn btn-block" onclick="toggleBlock('${s.tz}', true)">
+                        : `<button class="action-btn btn-block" onclick="toggleBlock(${jsArg(s.tz)}, true)">
                                <i class="fas fa-ban"></i> חסום מערכת
                            </button>`
                     }
                     ${s.chat_blocked
-                        ? `<button class="action-btn btn-unblock" onclick="toggleChatBlock('${s.tz}', false)">
+                        ? `<button class="action-btn btn-unblock" onclick="toggleChatBlock(${jsArg(s.tz)}, false)">
                                <i class="fas fa-comment"></i> שחרר צ'אט
                            </button>`
-                        : `<button class="action-btn btn-block" onclick="toggleChatBlock('${s.tz}', true)">
+                        : `<button class="action-btn btn-block" onclick="toggleChatBlock(${jsArg(s.tz)}, true)">
                                <i class="fas fa-comment-slash"></i> חסום צ'אט
                            </button>`
                     }
-                    <button class="action-btn btn-delete" onclick="deleteStudent('${s.tz}', '${(s.name||'').replace(/'/g,"\\'")}')">
+                    <button class="action-btn btn-delete" onclick="deleteStudent(${jsArg(s.tz)}, ${jsArg(s.name||'')})">
                         <i class="fas fa-trash"></i>
                     </button>
                 </div>
@@ -1363,11 +1371,11 @@
             const initial = u.name ? u.name.charAt(0) : '?';
             const lastSeenStr = u.lastSeen ? timeAgo(u.lastSeen) : 'לא ידוע';
             const yearLabel = {'A':"א'","B":"ב'","C":"ג'","D":"ד'"};
-            return `<div class="drill-user-item" onclick="showUserActivity('${u.tz}')">
-                <div class="drill-user-avatar" style="background:${color}">${initial}</div>
+            return `<div class="drill-user-item" onclick="showUserActivity(${jsArg(u.tz)})">
+                <div class="drill-user-avatar" style="background:${color}">${esc(initial)}</div>
                 <div class="drill-user-info">
-                    <div class="drill-user-name">${u.name || 'ללא שם'}</div>
-                    <div class="drill-user-meta"><span class="drill-user-tz">${u.tz}</span> · שנה ${yearLabel[u.year] || u.year || '-'} · נראה ${lastSeenStr}</div>
+                    <div class="drill-user-name">${esc(u.name || 'ללא שם')}</div>
+                    <div class="drill-user-meta"><span class="drill-user-tz">${esc(u.tz)}</span> · שנה ${yearLabel[u.year] || u.year || '-'} · נראה ${lastSeenStr}</div>
                 </div>
                 <div class="drill-user-views">${u.totalViews || 0} צפיות</div>
             </div>`;
@@ -1479,7 +1487,7 @@
                     const time = new Date(p.timestamp).toLocaleString('he-IL');
                     return `<div class="activity-timeline-item">
                         <div class="activity-timeline-icon" style="background:#eff6ff;color:#2563eb"><i class="fas fa-globe"></i></div>
-                        <div class="activity-timeline-text" title="${p.path}">${shortPath}</div>
+                        <div class="activity-timeline-text" title="${esc(p.path)}">${esc(shortPath)}</div>
                         <div class="activity-timeline-time">${time}</div>
                     </div>`;
                 }).join('');
@@ -1496,7 +1504,7 @@
                         const time = new Date(f.timestamp).toLocaleString('he-IL');
                         return `<div class="activity-timeline-item">
                             <div class="activity-timeline-icon" style="background:#d1fae5;color:#059669"><i class="fas fa-upload"></i></div>
-                            <div class="activity-timeline-text" title="${f.path}">${name}</div>
+                            <div class="activity-timeline-text" title="${esc(f.path)}">${esc(name)}</div>
                             <div class="activity-timeline-time">${time}</div>
                         </div>`;
                     }).join('');
@@ -1508,7 +1516,7 @@
                         const time = new Date(f.timestamp).toLocaleString('he-IL');
                         return `<div class="activity-timeline-item">
                             <div class="activity-timeline-icon" style="background:#eff6ff;color:#2563eb"><i class="fas fa-download"></i></div>
-                            <div class="activity-timeline-text" title="${f.path}">${name}</div>
+                            <div class="activity-timeline-text" title="${esc(f.path)}">${esc(name)}</div>
                             <div class="activity-timeline-time">${time}</div>
                         </div>`;
                     }).join('');
@@ -1590,9 +1598,9 @@
             <thead><tr><th>שם</th><th>ת.ז</th><th>שנה</th><th>הכניס ציונים</th><th>קורסים</th></tr></thead>
             <tbody>${filtered.map(s => {
                 const yearLabel = {'A':"א'","B":"ב'","C":"ג'","D":"ד'"};
-                return `<tr style="cursor:pointer" onclick="showUserActivity('${s.tz}')">
-                    <td style="font-weight:600">${s.name || 'ללא שם'}</td>
-                    <td style="direction:ltr;color:var(--muted)">${s.tz}</td>
+                return `<tr style="cursor:pointer" onclick="showUserActivity(${jsArg(s.tz)})">
+                    <td style="font-weight:600">${esc(s.name || 'ללא שם')}</td>
+                    <td style="direction:ltr;color:var(--muted)">${esc(s.tz)}</td>
                     <td>${yearLabel[s.year] || s.year || '-'}</td>
                     <td>${s.hasGrades ? '<span style="color:#059669;font-weight:700">✅ כן</span>' : '<span style="color:#dc2626;font-weight:700">❌ לא</span>'}</td>
                     <td><span style="font-weight:700;color:var(--primary)">${s.coursesWithGrades || 0}</span></td>
@@ -1607,13 +1615,13 @@
     async function loadChats() {
         const listEl = document.getElementById('chat-users-list');
         listEl.innerHTML = allStudents.map(s => `
-            <div onclick="openChat('${s.tz}', '${s.name}')" style="padding: 12px; cursor: pointer; border-bottom: 1px solid #eee; display: flex; align-items: center; gap: 10px; transition: 0.2s;" class="chat-user-item hover:bg-slate-50">
+            <div onclick="openChat(${jsArg(s.tz)}, ${jsArg(s.name)})" style="padding: 12px; cursor: pointer; border-bottom: 1px solid #eee; display: flex; align-items: center; gap: 10px; transition: 0.2s;" class="chat-user-item hover:bg-slate-50">
                 <div style="width: 40px; height: 40px; background: var(--primary); color: white; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold;">
-                    ${s.name ? s.name.charAt(0) : '?'}
+                    ${esc(s.name ? s.name.charAt(0) : '?')}
                 </div>
                 <div>
-                    <div style="font-weight: bold; font-size: 0.9rem;">${s.name || 'ללא שם'}</div>
-                    <div style="font-size: 0.8rem; color: var(--muted);">${s.tz}</div>
+                    <div style="font-weight: bold; font-size: 0.9rem;">${esc(s.name || 'ללא שם')}</div>
+                    <div style="font-size: 0.8rem; color: var(--muted);">${esc(s.tz)}</div>
                 </div>
             </div>
         `).join('');
@@ -1637,7 +1645,7 @@
             const container = document.getElementById('chat-messages-container');
             container.innerHTML = msgs.map(m => `
                 <div style="padding: 10px 14px; border-radius: 12px; max-width: 80%; ${m.sender === 'admin' ? 'background: #d1fae5; align-self: flex-start;' : 'background: white; align-self: flex-end;'} box-shadow: 0 1px 2px rgba(0,0,0,0.05);">
-                    <div style="font-size: 0.9rem; color: #1e293b;">${m.message}</div>
+                    <div style="font-size: 0.9rem; color: #1e293b; white-space: pre-wrap;">${esc(m.message)}</div>
                     <div style="font-size: 0.7rem; color: #94a3b8; margin-top: 4px;">${new Date(m.timestamp).toLocaleString()}</div>
                 </div>
             `).join('');
@@ -1652,7 +1660,7 @@
         if (!text) return;
         
         try {
-            await fetch(`/api/chat/${activeChatTz}`, {
+            await adminFetch(`/api/chat/${activeChatTz}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ message: text, sender: 'admin' })

@@ -92,6 +92,18 @@
               return fetch(url, options);
           };
           const [isAdmin, setIsAdmin] = React.useState(false);
+          // Server-verified admin credential for drive/share actions (the TZ alone is no longer trusted)
+          const [editToken, setEditToken] = React.useState(sessionStorage.getItem('editToken') || '');
+          const credHeaders = () => ({ 'x-admin-session': adminSessionId, 'x-edit-token': editToken });
+          const etParam = editToken ? `&et=${encodeURIComponent(editToken)}` : '';
+          React.useEffect(() => {
+              if (isAdminMode && adminSessionId && !editToken) {
+                  adminFetch('/api/auth/edit-token', { method: 'POST' })
+                      .then(r => r.ok ? r.json() : null)
+                      .then(d => { if (d && d.token) { sessionStorage.setItem('editToken', d.token); setEditToken(d.token); } })
+                      .catch(() => {});
+              }
+          }, []);
           
           const [files, setFiles] = useState([]);
           const [loading, setLoading] = useState(false);
@@ -301,7 +313,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
                   }
               }
 
-              const response = await fetch(`/api/drive/list?path=${encodeURIComponent(actualPath)}&tz=${tz}&editMode=${editMode}&share=${shareToken}`);
+              const response = await fetch(`/api/drive/list?path=${encodeURIComponent(actualPath)}&tz=${tz}&editMode=${editMode}&share=${shareToken}`, { headers: credHeaders() });
               const data = await response.json();
               if (data.sharedRoot) {
                   setSharedRoot(data.sharedRoot);
@@ -336,7 +348,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
             } finally {
               if (showLoading) setLoading(false);
             }
-          }, [tz, editMode, courseIdParam, shareToken]);
+          }, [tz, editMode, courseIdParam, shareToken, editToken]);
 
           const currentPathRef = useRef(currentPath);
           useEffect(() => { currentPathRef.current = currentPath; }, [currentPath]);
@@ -433,7 +445,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
 
           const getDownloadUrl = (file) => {
             const basePath = currentPath === "" ? "" : currentPath;
-            return `/studies${basePath}/${file.name}?tz=${tz}&share=${shareToken}`;
+            return `/studies${basePath}/${file.name}?tz=${tz}&share=${shareToken}${etParam}`;
           };
 
           const getRawFileUrl = (file) => {
@@ -571,7 +583,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
 
           const handleDownloadFolderAsZip = () => {
              const tz = localStorage.getItem('student_tz') || '';
-             const url = `/api/drive/download-zip?path=${encodeURIComponent(currentPath)}&tz=${tz}&share=${shareToken}`;
+             const url = `/api/drive/download-zip?path=${encodeURIComponent(currentPath)}&tz=${tz}&share=${shareToken}${etParam}`;
              window.open(url, '_blank');
           };
 
@@ -583,6 +595,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
                    body: JSON.stringify({ password: passwordModal.inputVal })
                 });
                 if (res.ok) {
+                   try { const d = await res.json(); if (d && d.token) { sessionStorage.setItem('editToken', d.token); setEditToken(d.token); } } catch(_) {}
                    setEditMode(true);
                    setPasswordModal({ open: false, inputVal: '', error: '' });
                 } else {
@@ -606,7 +619,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
 
           const fetchItemShares = async (itemPath) => {
               try {
-                  const res = await fetch(`/api/drive/shares?path=${encodeURIComponent(itemPath)}&tz=${tz}`);
+                  const res = await fetch(`/api/drive/shares?path=${encodeURIComponent(itemPath)}&tz=${tz}`, { headers: credHeaders() });
                   const data = await res.json();
                   setItemShareModal(prev => ({ ...prev, shares: data }));
               } catch(e) {}
@@ -617,7 +630,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
               try {
                   const res = await fetch('/api/drive/share', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json', ...credHeaders() },
                       body: JSON.stringify({
                           tz,
                           path: item.path,
@@ -641,7 +654,8 @@ const [previewLoading, setPreviewLoading] = useState(false);
               if (!confirm('האם אתה בטוח שברצונך למחוק קישור שיתוף זה?')) return;
               try {
                   const res = await fetch(`/api/drive/share/${shareId}?tz=${tz}`, {
-                      method: 'DELETE'
+                      method: 'DELETE',
+                      headers: credHeaders()
                   });
                   if (res.ok) {
                       if (itemPath) fetchItemShares(itemPath);
@@ -657,7 +671,7 @@ const [previewLoading, setPreviewLoading] = useState(false);
 
           const fetchAllShares = async () => {
               try {
-                  const res = await fetch(`/api/drive/all-shares?tz=${tz}`);
+                  const res = await fetch(`/api/drive/all-shares?tz=${tz}`, { headers: credHeaders() });
                   const data = await res.json();
                   setAllShares(data);
               } catch(e) {}
