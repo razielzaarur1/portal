@@ -4,7 +4,7 @@ database.sqlite
 .DS_Store
 
 # Runtime data and personal information: never commit
-data/
+/data/
 *.db
 *.sqlite
 *.sqlite-*
