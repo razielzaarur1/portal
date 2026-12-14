@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Commits pending changes, pushes main, then builds the demo and pushes it to the gh-pages branch.
-# Usage: demo/publish.sh
+# Usage: demo/publish.sh ["commit message"]
 # GitHub asks once for a username and a token (kept in memory for 5 minutes).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -13,8 +13,7 @@ ID=(-c "user.name=$NAME" -c "user.email=$EMAIL")
 
 git add -A
 if ! git diff --cached --quiet; then
-  git "${ID[@]}" commit -q -m "Fix demo publishing: only ignore the top-level data folder" \
-    -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+  git "${ID[@]}" commit -q -m "${1:-Update portal and demo}"
 fi
 git "${AUTH[@]}" push origin main
 
